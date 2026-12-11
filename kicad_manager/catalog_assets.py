@@ -5,14 +5,13 @@ from functools import lru_cache
 from pathlib import Path
 import hashlib
 import json
-import os
 import re
 import sqlite3
 import tempfile
 import threading
 
 from .storage_layout import asset_files, asset_prefix, asset_root, copy_assets
-from .common import HOME, apply_files, digest, need, stamp
+from .common import HOME, apply_files, digest, kicad_share, need, stamp
 from .catalog_data import catalog_asset_reference, ipn_token
 from .library_tables import expand
 from .catalog_paths import portable_env, catalog_key, installed, liburi
@@ -209,7 +208,7 @@ def populate_category_symbols(database):
     marker = database.parent / ".category-symbols-v1"
     if marker.exists() or not folder.is_dir():
         return
-    standard = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "KiCad" / "10.0" / "share" / "kicad"
+    standard = kicad_share()
     with closing(sqlite3.connect(database)) as connection:
         rows = connection.execute("SELECT DISTINCT category, symbol FROM resistors").fetchall()
     for category, reference in rows:
@@ -224,7 +223,7 @@ def populate_category_footprints(database):
     marker = database.parent / ".category-footprints-v1"
     if marker.exists() or not folder.is_dir():
         return
-    standard = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "KiCad" / "10.0" / "share" / "kicad"
+    standard = kicad_share()
     with closing(sqlite3.connect(database)) as connection:
         rows = connection.execute("SELECT DISTINCT category, footprint FROM resistors WHERE footprint <> ''").fetchall()
     for category, reference in rows:
@@ -280,7 +279,7 @@ def existing_catalog_model_links(content, database, model, sources, destination=
 
 def collect_catalog_assets(database, part, schematic=None, refs=(), connection=None, *, destination=None):
     project = schematic.parent if schematic else None
-    standard = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "KiCad" / "10.0" / "share" / "kicad"
+    standard = kicad_share()
     destination = destination or asset_root(database.parent)
     missing = set()
     model_paths = []
@@ -411,7 +410,7 @@ def staged_catalog_assets(database, connection):
 
 def populate_missing_models(database, category):
     destination = asset_root(database.parent)
-    standard = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "KiCad" / "10.0" / "share" / "kicad"
+    standard = kicad_share()
     with closing(sqlite3.connect(database)) as connection, connection:
         rows = connection.execute(
             "SELECT id, footprint FROM resistors WHERE category = ? AND model_3d = '' AND footprint <> ''",

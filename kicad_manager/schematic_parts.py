@@ -1,17 +1,17 @@
 """KiCad Manager — schematic parts."""
 
 from pathlib import Path
-import os
 import re
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 
-from .catalog_data import FIELDS, IMPORT_FIELDS
+from .catalog_data import FIELDS, IMPORT_FIELDS, MAKER_ALIASES, TECH, TECH_ALIASES
+from .common import kicad_cli
 
 
 def read_schematic_parts(schematic, category):
-    cli = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "KiCad" / "10.0" / "bin" / "kicad-cli.exe"
+    cli = kicad_cli()
     with tempfile.TemporaryDirectory(prefix="kicad-import-") as folder:
         output = Path(folder) / "parts.xml"
         subprocess.run(
@@ -43,7 +43,14 @@ def read_schematic_parts(schematic, category):
         }
         for name, aliases in IMPORT_FIELDS.items():
             values[name] = next((fields[a] for a in aliases if fields.get(a)), "")
-        key = tuple(values[column] for column, _ in FIELDS)
+        values["maker"] = next((fields[a] for a in MAKER_ALIASES if fields.get(a)), "")
+        for name, aliases in TECH_ALIASES.items():
+            values[name] = next((fields[a] for a in aliases if fields.get(a)), "")
+        key = (
+            tuple(values[column] for column, _ in FIELDS),
+            values["maker"],
+            tuple(values[k] for k in TECH),
+        )
         rows.setdefault(key, (values, []))[1].append(ref)
     return list(rows.values())
 

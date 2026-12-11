@@ -10,10 +10,10 @@ from urllib.parse import urlsplit
 from urllib.request import Request
 from urllib.request import urlopen
 import json
-import os
 import re
 import threading
 
+from .common import kicad_share
 from .github import github_repository_url
 from .kicad_assets import find_asset_library, project_board_footprint
 from .sexpr import sexpr_children
@@ -147,7 +147,7 @@ class GitHubProjectFiles:
 
     def stage_part(self, part, mode, schematic, refs):
         project = schematic.parent
-        standard = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "KiCad" / "10.0" / "share" / "kicad"
+        standard = kicad_share()
         kind, field = ("symbols", "symbol") if mode == 0 else ("footprints", "footprint")
         alias, separator, name = part[field].partition(":")
         if not separator or not re.fullmatch(r"[^:/\\]+", alias) or not re.fullmatch(r"[^:/\\]+", name):

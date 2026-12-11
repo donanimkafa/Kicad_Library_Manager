@@ -10,7 +10,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 from .catalog_assets import embedded_symbol_library
-from .common import need, put, read
+from .common import kicad_cli, kicad_python, kicad_share, need, put, read
 from .kicad_assets import (
     asset_source_path,
     find_asset_library,
@@ -21,9 +21,9 @@ from .sexpr import ch, drop, edit, parse, sub
 
 
 @lru_cache(maxsize=64)
-def render_library_entry(directory, entry, field):
+def render_library_entry(directory, entry, field, *, catalog=False):
     programs = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-    cli = programs / "KiCad" / "10.0" / "bin" / "kicad-cli.exe"
+    cli = kicad_cli()
     inkscape = shutil.which("inkscape.com") or programs / "Inkscape" / "bin" / "inkscape.com"
     library, name = entry.split(":", 1)
     options = {"check": True, "capture_output": True, "timeout": 15,
@@ -35,8 +35,20 @@ def render_library_entry(directory, entry, field):
         else:
             preview_library = Path(folder) / "preview.pretty"
             preview_library.mkdir()
-            shutil.copyfile(directory / f"{library}.pretty" / f"{name}.kicad_mod",
-                            preview_library / f"{name}.kicad_mod")
+            source = directory / f"{library}.pretty" / f"{name}.kicad_mod"
+            target = preview_library / source.name
+            if catalog:
+                text = source.read_text(encoding="utf-8-sig")
+                changes = []
+                for node in ch(parse(text)):
+                    if node[0] == "property" and node[1] in ("Reference", "Value"):
+                        changes.append(sub(node[2], ""))
+                    elif node[0] == "fp_text" and (node[1] in ("reference", "value")
+                            or node[2] in ("${REFERENCE}", "${VALUE}", "%R", "%V")):
+                        changes.append(drop(node))
+                target.write_text(edit(text, changes), encoding="utf-8")
+            else:
+                shutil.copyfile(source, target)
             command = ["fp", "export", "svg", "--footprint", name,
                        "--layers", "F.Cu,F.SilkS,F.Fab,F.CrtYd",
                        "--output", folder, str(preview_library)]
@@ -46,34 +58,35 @@ def render_library_entry(directory, entry, field):
             raise ValueError("KiCad önizleme çizimi üretmedi.")
         svg = units[0]
         _, _, width, height = map(float, ET.parse(svg).getroot().get("viewBox").split())
-        dimension = "--export-width=280" if width >= height else "--export-height=255"
+        dimension = f"--export-width={1200 if catalog else 280}" if width >= height else (
+            f"--export-height={1200 if catalog else 255}")
         png = svg.with_suffix(".png")
-        subprocess.run([str(inkscape), str(svg), f"--export-filename={png}", dimension], **options)
+        area = ["--export-area-drawing"] if catalog and field == "footprint" else []
+        subprocess.run([str(inkscape), str(svg), f"--export-filename={png}", dimension, *area], **options)
         return png.read_bytes(), len(units)
 
 
 @lru_cache(maxsize=32)
-def render_footprint_3d(directory, entry, explicit_model, schematic_folder):
-    programs = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-    install = programs / "KiCad" / "10.0"
+def render_footprint_3d(directory, entry, explicit_model, schematic_folder, *, catalog=False):
+    standard = kicad_share()
     library, name = entry.split(":", 1)
     model_name = explicit_model or footprint_model(directory, entry)
     if not model_name:
         raise ValueError("Footprint için 3B model tanımlanmamış.")
-    model_path = asset_source_path(model_name, schematic_folder, install / "share" / "kicad")
+    model_path = asset_source_path(model_name, schematic_folder, standard)
     if model_path is None or not model_path.is_file():
         raise ValueError("3B model dosyası bulunamadı.")
     script = '''
 import sys
 import pcbnew as pcb
-library, name, model_path, override, output = sys.argv[1:]
+library, name, model_path, output = sys.argv[1:]
 board = pcb.BOARD()
 footprint = pcb.FootprintLoad(library, name)
 footprint.SetPosition(pcb.VECTOR2I(pcb.FromMM(50), pcb.FromMM(50)))
 footprint.Reference().SetVisible(False)
 footprint.Value().SetVisible(False)
 models = footprint.Models()
-if not override and len(models):
+if len(models):
     model = models[0]
 else:
     model = pcb.FP_3DMODEL()
@@ -102,12 +115,11 @@ pcb.SaveBoard(output, board)
     with tempfile.TemporaryDirectory(prefix="kicad-3d-") as folder:
         board = Path(folder) / "preview.kicad_pcb"
         image = Path(folder) / "preview.png"
-        subprocess.run([str(install / "bin" / "python.exe"), "-c", script,
-                        str(directory / f"{library}.pretty"), name, str(model_path),
-                        "yes" if explicit_model and explicit_model != footprint_model(directory, entry) else "",
-                        str(board)], **options)
-        subprocess.run([str(install / "bin" / "kicad-cli.exe"), "pcb", "render",
-                        "--width", "300", "--height", "275", "--rotate", "35,0,30",
+        subprocess.run([str(kicad_python()), "-c", script,
+                        str(directory / f"{library}.pretty"), name, str(model_path), str(board)], **options)
+        subprocess.run([str(kicad_cli()), "pcb", "render",
+                        "--width", "960" if catalog else "300", "--height", "880" if catalog else "275",
+                        "--side", "top", "--rotate", "-35,0,30",
                         "--output", str(image), str(board)], **options)
         return image.read_bytes()
 
@@ -123,7 +135,7 @@ def schematic_preview(part, mode, schematic, refs=()):
     entry = part["symbol" if mode == 0 else "footprint"]
     if not re.fullmatch(r"[^:/\\]+:[^:/\\]+", entry):
         raise ValueError("Geçerli kütüphane referansı bulunamadı.")
-    standard = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "KiCad" / "10.0" / "share" / "kicad"
+    standard = kicad_share()
     project = schematic.parent if schematic.is_file() else schematic
     kind = "symbols" if mode == 0 else "footprints"
     lib, name = entry.split(":", 1)

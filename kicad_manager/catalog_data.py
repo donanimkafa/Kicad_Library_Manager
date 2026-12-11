@@ -14,11 +14,19 @@ from .common import norm
 
 def duplicate_code(connection, part, exclude_ipn=None):
     columns = ("mpn", "lcsc", "mouser", "digikey")
-    for index, label in enumerate(columns, 1):
-        value = norm(part.get(label))
-        if not value:
-            continue
-        for row in connection.execute(f"SELECT id, {', '.join(columns)} FROM resistors"):
+    targets = [
+        (index, label, value)
+        for index, label in enumerate(columns, 1)
+        if (value := norm(part.get(label)))
+    ]
+    if not targets:
+        return ""
+    rows = connection.execute(
+        "SELECT id, mpn, lcsc, mouser, digikey FROM resistors "
+        "WHERE mpn <> '' OR lcsc <> '' OR mouser <> '' OR digikey <> ''"
+    ).fetchall()
+    for index, label, value in targets:
+        for row in rows:
             if row[0] != exclude_ipn and norm(row[index]) == value:
                 return f"{label.upper()} zaten {row[0]} kaydında var."
     return ""
@@ -118,8 +126,39 @@ IMPORT_FIELDS = {
     "model_3d": ("3dmodel", "3bmodel"),
 }
 
+MAKER_ALIASES = ("manufacturer", "mfr", "brand", "maker")
 
-TECH=('voltage','tolerance','power','dielectric','tcr','pins','pitch','locking')
+TECH_ALIASES = {
+    "voltage": ("voltage", "ratedvoltage", "voltagerating"),
+    "tolerance": ("tolerance", "tol"),
+    "power": ("power", "ratedpower"),
+    "dielectric": ("dielectric",),
+    "tcr": ("tcr",),
+    "pins": ("pins",),
+    "pitch": ("pitch",),
+    "locking": ("locking",),
+}
+
+TECH = tuple(TECH_ALIASES)
+
+
+def ensure_manufacturer_table(connection):
+    """Create the auxiliary manufacturer table and cleanup trigger if missing."""
+    connection.execute("CREATE TABLE IF NOT EXISTS kpm_manufacturers(id TEXT PRIMARY KEY, manufacturer TEXT NOT NULL)")
+    connection.execute(
+        "CREATE TRIGGER IF NOT EXISTS kpm_remove_maker AFTER DELETE ON resistors "
+        "BEGIN DELETE FROM kpm_manufacturers WHERE id=OLD.id; END"
+    )
+
+
+def set_manufacturer(connection, ipn, maker):
+    """Store or delete the manufacturer entry for the given part IPN."""
+    ensure_manufacturer_table(connection)
+    value = str(maker or "").strip()
+    if value:
+        connection.execute("INSERT OR REPLACE INTO kpm_manufacturers VALUES (?, ?)", (ipn, value))
+    else:
+        connection.execute("DELETE FROM kpm_manufacturers WHERE id = ?", (ipn,))
 
 
 def registry_snapshot(database):

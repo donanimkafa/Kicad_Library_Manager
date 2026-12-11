@@ -10,15 +10,13 @@ import subprocess
 import tkinter as tk
 import xml.etree.ElementTree as ET
 
-from .catalog_assets import collect_catalog_assets, require_catalog_assets, staged_catalog_assets
-from .catalog_data import FIELDS, duplicate_code, next_ipn, remember_part_sources
+from .catalog_import import import_schematic_selection
 from .github_files import GitHubProjectFiles
 from .previews import schematic_preview
 from .schematic_parts import (
     catalog_part_keys,
     import_status,
     read_schematic_parts,
-    schematic_part_keys,
 )
 
 
@@ -87,9 +85,11 @@ class GitHubImportDialog(simpledialog.Dialog):
 
 
 class SchematicImportDialog(simpledialog.Dialog):
-    def __init__(self, parent, database, category, schematic, remote=None):
+    def __init__(self, parent, database, category, schematic, remote=None, dbl=None):
         self.database, self.category, self.schematic = database, category, schematic
+        self.dbl = dbl
         self.remote = remote
+        self.alerts = []
         self.worker = ThreadPoolExecutor(max_workers=3)
         self.timer = None
         self.preview_timer = None
@@ -171,40 +171,16 @@ class SchematicImportDialog(simpledialog.Dialog):
         if not selection:
             self.status.set("Önce listeden en az bir parça seç.")
             return False
-        added, skipped, missing = 0, 0, set()
+        selected_items = [self.rows[int(index)] for index in selection]
         try:
-            with closing(sqlite3.connect(self.database)) as connection, connection:
-                connection.execute("BEGIN IMMEDIATE")
-                if not connection.execute("SELECT 1 FROM categories WHERE name = ?", (self.category,)).fetchone():
-                    self.status.set("Kategori artık bulunamadı.")
-                    return False
-                keys = catalog_part_keys(connection)
-                columns = ", ".join(name for name, _ in FIELDS)
-                placeholders = ", ".join("?" for _ in range(len(FIELDS) + 1))
-                with staged_catalog_assets(self.database, connection) as stage:
-                    for index in selection:
-                        part, refs = self.rows[int(index)]
-                        if import_status(part, keys) or duplicate_code(connection, part):
-                            skipped += 1
-                            continue
-                        if self.remote:
-                            self.remote.stage_part(part, 0, self.schematic, refs)
-                            self.remote.stage_part(part, 2, self.schematic, refs)
-                        ipn = next_ipn(connection, self.category, part["resistance"], part["footprint"], part["symbol"])
-                        original = part
-                        part = part.copy()
-                        original_keys = schematic_part_keys(part)
-                        unresolved = collect_catalog_assets(self.database, part, self.schematic, refs, connection, destination=stage)
-                        require_catalog_assets(unresolved, explicit_model=bool(original["model_3d"]))
-                        missing.update(unresolved)
-                        connection.execute(f"INSERT INTO resistors (id, {columns}) VALUES ({placeholders})",
-                                           (ipn, *(part[name] for name, _ in FIELDS)))
-                        remember_part_sources(connection, ipn, original, part)
-                        keys.update(original_keys)
-                        added += 1
+            added, skipped, missing, alerts = import_schematic_selection(
+                self.database, self.dbl, self.category, self.schematic,
+                selected_items, remote=self.remote,
+            )
         except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
             self.status.set(f"Parçalar kaydedilemedi: {error}")
             return False
+        self.alerts = alerts
         self.result = added, skipped, missing
         return True
 

@@ -32,8 +32,47 @@ def clean(s): return re.sub(r'[^A-Za-z0-9_.+-]+','_',s).strip(' .')[:88] or 'Par
 
 
 def kid():
-    p=Path(os.getenv('ProgramFiles','C:/Program Files'))/'KiCad'/'10.0'/'bin'
-    return Path(shutil.which('kicad-cli')).parent if not p.exists() and shutil.which('kicad-cli') else p
+    """Return the KiCad 10 bin directory from env, standard locations, or PATH."""
+    env_bin = os.getenv('KICAD10_BIN_DIR') or os.getenv('KICAD_BIN_DIR')
+    if env_bin and Path(env_bin).is_dir():
+        return Path(env_bin)
+    candidates = [Path(os.getenv('ProgramFiles', 'C:/Program Files')) / 'KiCad' / '10.0' / 'bin']
+    local_app = os.getenv('LOCALAPPDATA')
+    if local_app:
+        candidates.append(Path(local_app) / 'Programs' / 'KiCad' / '10.0' / 'bin')
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    cli = shutil.which('kicad-cli')
+    return Path(cli).parent if cli else candidates[0]
+
+
+def kicad_share():
+    """Return the KiCad 10 share/kicad directory."""
+    return kid().parent / 'share' / 'kicad'
+
+
+def kicad_cli():
+    """Return the path to the KiCad CLI executable."""
+    exe_name = 'kicad-cli.exe' if os.name == 'nt' else 'kicad-cli'
+    exe = kid() / exe_name
+    if exe.is_file():
+        return exe
+    found = shutil.which('kicad-cli')
+    return Path(found) if found else exe
+
+
+def kicad_python():
+    """Return the path to KiCad's bundled Python interpreter."""
+    exe_name = 'python.exe' if os.name == 'nt' else 'python3'
+    return kid() / exe_name
+
+
+def kicad_config_dir():
+    """Return the user's KiCad 10 configuration directory."""
+    if os.environ.get('KICAD_CONFIG_HOME'):
+        return Path(os.environ['KICAD_CONFIG_HOME']) / '10.0'
+    return Path(os.getenv('APPDATA', str(Path.home() / '.config'))) / 'kicad' / '10.0'
 
 
 def run(args):

@@ -1,7 +1,7 @@
 """KiCad Manager — libraries ui."""
 
 from pathlib import Path
-from os import startfile
+import os
 from tkinter import filedialog
 from tkinter import messagebox
 from tkinter import ttk
@@ -14,7 +14,7 @@ from .catalog_dialogs import CatalogAuditDialog, NewLibraryDialog
 from .catalog_paths import installed
 from .catalog_store import bind_catalog_project
 from .portable import install_portable, package_catalog, portable_bind
-from .widgets import noteview
+from .widgets import action_menu, noteview
 
 
 class LibrariesTab(ttk.Frame):
@@ -24,18 +24,20 @@ class LibrariesTab(ttk.Frame):
         self.activate = activate
         buttons = ttk.Frame(self)
         buttons.pack(fill="x", pady=(0, 8))
-        for label, action in (
-            ("Yeni kütüphane", self.create), ("Aktif et", self.use),
-            ("Sil / Arşivle", self.archive), ("Arşivden çıkar", self.restore),
-            ("KiCad yolunu kopyala", self.copy_path),
-            ("KiCad projesine bağla", self.bind_project),
-            ("Kütüphane kontrolü", self.audit),
+        ttk.Button(buttons, text="Yeni kütüphane", command=self.create).pack(side="left")
+        self.activate_button = ttk.Button(buttons, text="Aktif et", command=self.use)
+        self.archive_button = ttk.Button(buttons, text="Arşivle", command=self.archive)
+        for control in (
+            self.activate_button,
+            action_menu(buttons, "KiCad bağlantıları", (
+                ("KiCad projesine bağla", self.bind_project), ("Bu PC’ye global bağla", self.setup_portable),
+                ("KiCad yolunu kopyala", self.copy_path))),
+            action_menu(buttons, "Kütüphane araçları", (
+                ("Kütüphane kontrolü", self.audit), ("Taşınabilir ZIP oluştur", self.export_portable),
+                ("Ana kütüphane klasörünü aç", self.open_storage))),
+            self.archive_button,
         ):
-            ttk.Button(buttons, text=label, command=action).pack(side="left", padx=(0, 6))
-        portable=ttk.Frame(self);portable.pack(fill='x',pady=(0,9))
-        ttk.Button(portable,text='Bu PC’ye global bağla',command=self.setup_portable).pack(side='left',padx=(0,6))
-        ttk.Button(portable,text='Taşınabilir ZIP oluştur',command=self.export_portable).pack(side='left',padx=(0,8))
-        ttk.Button(portable,text='Ana kütüphane klasörünü aç',command=self.open_storage).pack(side='left')
+            control.pack(side="left", padx=(6, 0))
         self.table = ttk.Treeview(self, columns=("name", "status"), show="headings", selectmode="browse")
         self.table.heading("name", text="Kütüphane")
         self.table.heading("status", text="Durum")
@@ -58,8 +60,17 @@ class LibrariesTab(ttk.Frame):
 
     def show_paths(self, _event=None):
         selection = self.table.selection()
+        self.activate_button.state(["disabled"])
+        self.archive_button.state(["disabled"])
         if selection:
             key = selection[0]
+            archived = self.registry.state["libraries"][key]["archived"]
+            self.archive_button.configure(text="Arşivden çıkar" if archived else "Arşivle",
+                                          command=self.restore if archived else self.archive)
+            if key != self.registry.state["active"]:
+                self.archive_button.state(["!disabled"])
+                if not archived:
+                    self.activate_button.state(["!disabled"])
             self.paths.set(
                 f"Ana kütüphane klasörü  {self.registry.base}\n"
                 f"Katalog dosyaları  {self.registry.folder(key)}\n"
@@ -67,7 +78,10 @@ class LibrariesTab(ttk.Frame):
             )
 
     def open_storage(self):
-        startfile(str(self.registry.base))
+        if hasattr(os, "startfile"):
+            os.startfile(str(self.registry.base))
+        else:
+            self.status.set(str(self.registry.base))
 
     def selected(self):
         selection = self.table.selection()
@@ -181,7 +195,7 @@ class LibrariesTab(ttk.Frame):
         try:
             db,dbl=self.registry.open(key);notes=package_catalog(db,Path(output))
             self.status.set('Taşınabilir paket hazır • '+output)
-            noteview(self,'Taşınabilir paket',output+'\n\nZIP’i diğer bilgisayara çıkarın. KiCad’i kapatın. Paketteki programı açıp Kütüphaneler > Bu PC’ye global bağla seçeneğini çalıştırın.\n\n'+'\n'.join(notes))
+            noteview(self,'Taşınabilir paket',output+'\n\nZIP’i diğer bilgisayara çıkarın. KiCad’i kapatın. Paketteki programı açıp Kütüphaneler > KiCad bağlantıları > Bu PC’ye global bağla seçeneğini çalıştırın.\n\n'+'\n'.join(notes))
         except Exception as e:messagebox.showerror('Taşınabilir paket',str(e),parent=self)
     def bind_project(self):
         key = self.selected()

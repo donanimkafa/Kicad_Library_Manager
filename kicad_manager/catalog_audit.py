@@ -2,19 +2,19 @@
 
 from contextlib import closing
 from pathlib import Path
-import os
 import re
 import sqlite3
 
 from .storage_layout import asset_root
 from .catalog_paths import portable_env
+from .common import kicad_share
 from .library_tables import expand
 from .catalog_assets import footprint_model_references, read_symbol_nodes
 from .kicad_assets import asset_source_path, find_asset_library
 
 
 def audit_catalog(database):
-    standard = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "KiCad" / "10.0" / "share" / "kicad"
+    standard = kicad_share()
     assets = asset_root(database.parent)
     catalog_env, _ = portable_env(database)
     issues = []

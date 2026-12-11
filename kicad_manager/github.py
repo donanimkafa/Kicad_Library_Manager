@@ -63,6 +63,21 @@ def git_options():
     }
 
 
+def _format_github_error(phase, error):
+    """Append concise subprocess or system error details to the phase message."""
+    if isinstance(error, subprocess.CalledProcessError):
+        raw = error.stderr or error.stdout or b""
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        detail = lines[-1] if lines else ""
+    elif isinstance(error, subprocess.TimeoutExpired):
+        detail = "İşlem zaman aşımına uğradı."
+    else:
+        detail = str(error).strip()
+    return f"{phase}: {detail[:300]}" if detail else f"{phase}."
+
+
 def load_github_state(path):
     if not path.exists():
         return {}
@@ -125,8 +140,8 @@ def publish_github_catalog(url, database):
             write_github_state(state_file, state, url, staged_digest, baseline)
     except ValueError as error:
         return str(error)
-    except (OSError, sqlite3.Error, subprocess.SubprocessError):
-        return f"{phase}."
+    except (OSError, sqlite3.Error, subprocess.SubprocessError) as error:
+        return _format_github_error(phase, error)
     return "GitHub kataloğu zaten güncel." if same else "Katalog ve kütüphane dosyaları GitHub'a gönderildi."
 
 
@@ -169,8 +184,8 @@ def download_github_catalog(url, database):
             write_github_state(state_file, state, url, remote_digest, local_digest)
     except ValueError as error:
         return str(error)
-    except (OSError, sqlite3.Error, subprocess.SubprocessError):
-        return f"{phase}."
+    except (OSError, sqlite3.Error, subprocess.SubprocessError) as error:
+        return _format_github_error(phase, error)
     if same:
         return "Yerel katalog zaten güncel."
     linked = refresh_portable(database, normalize=False)

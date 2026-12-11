@@ -21,7 +21,8 @@ from .previews import render_library_entry
 
 
 class LibraryPicker(simpledialog.Dialog):
-    def __init__(self, parent, entries, label, directory, field):
+    def __init__(self, parent, entries, label, directory, field, confirm_text="Seç"):
+        self.confirm_text = confirm_text
         self.entries = [(name, name.casefold()) for name in entries]
         self.label = label
         self.directory = directory
@@ -66,7 +67,7 @@ class LibraryPicker(simpledialog.Dialog):
     def buttonbox(self):
         buttons = ttk.Frame(self, padding=8)
         buttons.pack()
-        ttk.Button(buttons, text="Seç", command=self.ok).pack(side="left", padx=4)
+        ttk.Button(buttons, text=self.confirm_text, command=self.ok).pack(side="left", padx=4)
         ttk.Button(buttons, text="Vazgeç", command=self.cancel).pack(side="left", padx=4)
         self.bind("<Return>", self.ok)
         self.bind("<Escape>", self.cancel)

@@ -172,7 +172,7 @@ def project_portable_table(path,kind,db,dbl,entries=()):
 
 
 def portable_bind(db,dbl,project):
-    need(installed(db),'Önce Kütüphaneler sekmesinden Bu PC’ye global bağla seçeneğini çalıştırın.')
+    need(installed(db),'Önce Kütüphaneler > KiCad bağlantıları > Bu PC’ye global bağla seçeneğini çalıştırın.')
     backup=HOME/'backups'/('project_'+stamp());notes=normalize_catalog(db,backup)
     changes=generated_tables(db)
     for kind in ('sym','fp'):
@@ -299,7 +299,7 @@ def package_catalog(db,output):
         external=sorted({row[f].partition(':')[0] for row in snap.parts.values() for f in ('symbol','footprint') if row[f] and row[f].partition(':')[0] not in snap.libs})
         guide=('KiCad 10 • Taşınabilir katalog\n\n1. ZIP içeriğini yazılabilir bir klasöre çıkarın. KiCad’i kapatın.\n'
                '2. Python 3.10+ (Tk desteği), KiCad 10 standart kütüphaneleri ve 64 bit SQLite3 ODBC Driver gerekir.\n'
-               '3. Paketteki KiCad_Manager.pyw dosyasını çalıştırın. kicad_manager klasörü yanında kalmalıdır. Kütüphaneler sekmesinde “Bu PC’ye global bağla” düğmesine basın.\n'
+               '3. Paketteki KiCad_Manager.pyw dosyasını çalıştırın. kicad_manager klasörü yanında kalmalıdır. Kütüphaneler > KiCad bağlantıları > Bu PC’ye global bağla seçeneğini kullanın.\n'
                '4. KiCad’i açın. Tercihler > Yolları Yapılandır içinde '+rootvar(key)+' değişkenini kontrol edin.\n'
                '5. Her bilgisayarda ve klasör değiştiğinde bağlantıyı tekrar kurun. Aynı katalog kimliği bu bilgisayarda tek klasöre bağlanır.\n'
                'Proje klasörü için KIPRJMOD kullanılır. Yerel ODBC bağlantısı her bilgisayarda yeniden oluşturulur.\n'

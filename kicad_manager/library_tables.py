@@ -5,7 +5,7 @@ import json
 import os
 import re
 
-from .common import kid, need, put, q, read
+from .common import kicad_config_dir, kid, need, put, q, read
 from .sexpr import ch, one, parse, sexpr_children, tok, v
 
 
@@ -25,8 +25,7 @@ def expand(s,env,base):
 
 
 def env_for(root,bin):
-    share=bin.parent/'share'/'kicad'; cfg=Path(os.getenv('APPDATA',str(Path.home()/'.config')))/'kicad'/'10.0'
-    if os.environ.get('KICAD_CONFIG_HOME'):cfg=Path(os.environ['KICAD_CONFIG_HOME'])/'10.0'
+    share=bin.parent/'share'/'kicad'; cfg=kicad_config_dir()
     e={'KICAD10_'+k+'_DIR':str(share/d) for k,d in [('SYMBOL','symbols'),('FOOTPRINT','footprints'),('3DMODEL','3dmodels')]}
     try: e.update(json.loads(read(cfg/'kicad_common.json'))['environment']['vars'])
     except (OSError,KeyError,ValueError,TypeError): pass

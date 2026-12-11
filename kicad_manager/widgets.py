@@ -67,6 +67,15 @@ def bar(parent):
     f=ttk.Frame(parent);f.pack(fill='x',pady=2);return f
 
 
+def action_menu(parent, label, actions):
+    control = ttk.Menubutton(parent, text=label)
+    menu = tk.Menu(control, tearoff=False)
+    for title, command in actions:
+        menu.add_command(label=title, command=command)
+    control.configure(menu=menu)
+    return control
+
+
 def gridview(parent,headers,widths,height=9):
     frame=ttk.Frame(parent);frame.pack(fill='both',expand=True)
     t=ttk.Treeview(frame,columns=list(range(len(headers))),show='headings',height=height,style='KPM.Treeview')

@@ -10,15 +10,18 @@ import tempfile
 
 from .reuse_plan import ReuseIndex
 from .storage_layout import asset_files, asset_prefix, asset_root, copy_assets
-from .catalog_assets import add_category_symbol, category_asset_stem, store_catalog_asset
+from .catalog_assets import add_category_symbol, category_asset_stem, staged_catalog_assets, store_catalog_asset
 from .catalog_data import (
     FIELDS,
     TECH,
     catalog_asset_reference,
     catalog_id,
+    duplicate_code,
+    ensure_manufacturer_table,
     next_ipn,
     registry_snapshot,
     remember_part_sources,
+    set_manufacturer,
 )
 from .catalog_paths import installed, liburi
 from .common import HOME, clean, digest, local, need, put, q, read, run, stamp
@@ -76,9 +79,9 @@ def copy_footprint(S, c, row, plan, category, root, index, alerts):
         return (S.base/relative).as_posix(), relative.as_posix()
 
     nodes = ch(node, 'model')
-    for index, model in enumerate(nodes):
-        path = row.model_override if index == 0 and row.model_override else (
-            models[index][1] if index < len(models) else None
+    for model_index, model in enumerate(nodes):
+        path = row.model_override if model_index == 0 and row.model_override else (
+            models[model_index][1] if model_index < len(models) else None
         )
         if safe_model(path):
             uri, recorded = model_uri(path)
@@ -90,12 +93,12 @@ def copy_footprint(S, c, row, plan, category, root, index, alerts):
     if not nodes and row.model_override:
         need(safe_model(row.model_override), 'Seçilen 3D model dosyası okunamadı.')
         uri, recorded = model_uri(row.model_override)
-        changes.append((node.end-1, node.end-1, '\\n(model '+q(uri)+')\\n'))
+        changes.append((node.end-1, node.end-1, '\n(model '+q(uri)+')\n'))
         recorded_models.append(recorded)
     folder.mkdir(parents=True, exist_ok=True)
-    index = 1
+    suffix_index = 1
     while True:
-        name = name_base if index == 1 else f'{name_base}-{index:02d}'
+        name = name_base if suffix_index == 1 else f'{name_base}-{suffix_index:02d}'
         path = folder / (name + '.kicad_mod')
         extra = [sub(node[1], name)]
         if prop(node, 'Value'):
@@ -106,8 +109,36 @@ def copy_footprint(S, c, row, plan, category, root, index, alerts):
             break
         if signature(parse(read(path))) == signature(parse(content)):
             break
-        index += 1
+        suffix_index += 1
     return catalog_asset_reference(c, 'footprints', folder, name), folder, next(iter(recorded_models), '')
+
+
+def _store_symbol_asset(c, root, category, row, symbol_asset, source, index):
+    """Store a normalized symbol in the catalog category file and register it in index."""
+    text, node = (symbol_asset.text, symbol_asset.node) if symbol_asset else source
+    name = clean((symbol_asset.ref if symbol_asset else row.sid).split(':')[-1].split('/')[-1])
+    # The database assigns its footprint. Symbol geometry can be shared across packages.
+    extra = [sub(prop(node, 'Footprint')[2], '')] if prop(node, 'Footprint') else []
+    stored = add_category_symbol(root / 'symbols', category, name, {name: symtext(text, node, name, more=extra)})
+    need(stored, 'Sembol yazılamadı • ' + name)
+    ref = catalog_asset_reference(c, 'symbols', *stored)
+    index.add_file('sym', ref, stored[0])
+    return ref
+
+
+def _insert_new_part(c, category, row, part, data):
+    """Insert a new part row with technical_data and optional manufacturer."""
+    ipn = next_ipn(c, category, part['resistance'], row.fid, row.sid)
+    fields = [k for k, _ in FIELDS]
+    technical = {k: data[k] for k in TECH if data.get(k)}
+    c.execute(
+        'INSERT INTO resistors(id,' + ','.join(fields) + ',technical_data) VALUES('
+        + ','.join('?' for _ in range(len(fields) + 2)) + ')',
+        [ipn] + [part[k] for k in fields] + [json.dumps(technical, ensure_ascii=False)],
+    )
+    if data.get('maker'):
+        set_manufacturer(c, ipn, data['maker'])
+    return ipn, dict(part, maker=data.get('maker', ''), **technical)
 
 
 def store_part(S, c, row, source, plan, index, alerts, root):
@@ -145,14 +176,7 @@ def store_part(S, c, row, source, plan, index, alerts, root):
     elif plan.symbol and (plan.symbol.central or not plan.copy_globals):
         part['symbol'] = plan.symbol.ref
     else:
-        text, node = (plan.symbol.text, plan.symbol.node) if plan.symbol else source
-        name = clean((plan.symbol.ref if plan.symbol else row.sid).split(':')[-1].split('/')[-1])
-        # The database assigns its footprint. Symbol geometry can be shared across packages.
-        extra = [sub(prop(node, 'Footprint')[2], '')] if prop(node, 'Footprint') else []
-        stored = add_category_symbol(root/'symbols', category, name, {name: symtext(text, node, name, more=extra)})
-        need(stored, 'Sembol yazılamadı • ' + name)
-        part['symbol'] = catalog_asset_reference(c, 'symbols', *stored)
-        index.add_file('sym', part['symbol'], stored[0])
+        part['symbol'] = _store_symbol_asset(c, root, category, row, plan.symbol, source, index)
 
     if plan.mode == 'repair':
         ipn = plan.ipn
@@ -160,15 +184,7 @@ def store_part(S, c, row, source, plan, index, alerts, root):
                   (part['symbol'], part['footprint'], part['model_3d'], ipn))
         current = {**existing, **{k: part[k] for k in ('symbol','footprint','model_3d')}}
     else:
-        ipn = next_ipn(c, category, part['resistance'], row.fid, row.sid)
-        fields = [k for k, _ in FIELDS]
-        technical = {k: data[k] for k in TECH if data.get(k)}
-        c.execute('INSERT INTO resistors(id,'+','.join(fields)+',technical_data) VALUES('
-                  +','.join('?' for _ in range(len(fields)+2))+')',
-                  [ipn]+[part[k] for k in fields]+[json.dumps(technical, ensure_ascii=False)])
-        if data.get('maker'):
-            c.execute('INSERT INTO kpm_manufacturers VALUES(?,?)', (ipn, data['maker']))
-        current = dict(part, maker=data.get('maker', ''), **technical)
+        ipn, current = _insert_new_part(c, category, row, part, data)
     remember_part_sources(c, ipn, original, part)
     c.execute('CREATE TABLE IF NOT EXISTS kpm_global_links(id TEXT PRIMARY KEY,symbol TEXT,footprint TEXT,model TEXT)')
     c.execute('CREATE TRIGGER IF NOT EXISTS kpm_remove_links AFTER DELETE ON resistors BEGIN DELETE FROM kpm_global_links WHERE id=OLD.id; END')
@@ -252,8 +268,7 @@ def import_rows(S,rows,log=lambda s:None,*,skip_unavailable=False,approved=None,
                         with closing(sqlite3.connect(S.db)) as old_db, closing(sqlite3.connect(backup/'parts.sqlite')) as saved:
                             old_db.backup(saved)
                         put(backup/'source.txt',str(S.db))
-                        c.execute('CREATE TABLE IF NOT EXISTS kpm_manufacturers(id TEXT PRIMARY KEY,manufacturer TEXT NOT NULL)')
-                        c.execute('CREATE TRIGGER IF NOT EXISTS kpm_remove_maker AFTER DELETE ON resistors BEGIN DELETE FROM kpm_manufacturers WHERE id=OLD.id; END')
+                        ensure_manufacturer_table(c)
                     ipn = store_part(S, c, r, sources[r.key], plan, index, alerts, stage)
                     (repaired if plan.mode == 'repair' else added).append((r, ipn))
                 for p in stage.rglob('*'):
@@ -299,8 +314,124 @@ def import_rows(S,rows,log=lambda s:None,*,skip_unavailable=False,approved=None,
     for row, ipn in added + repaired + reused:
         differences = S.diff(row, ipn)
         if not differences:
-            S.remember(row, ipn)
+            if getattr(S, 'record_history', True):
+                S.remember(row, ipn)
         else:
             alerts.append(ipn + ' • Proje eşleşmesi inceleme bekliyor • ' + ' / '.join(differences))
-    S.reload()
+    if getattr(S, 'record_history', True):
+        S.reload()
     return added, alerts, backup
+
+
+def _import_symbol_only_rows(session, rows, category, alerts):
+    """Import schematic-only rows lacking a footprint using ReuseIndex symbol deduplication."""
+    if not rows:
+        return 0
+    added = 0
+    with tempfile.TemporaryDirectory(prefix='KPM_symonly_') as wd:
+        workspace = Path(wd)
+        sources = prepare_symbols(session, rows, workspace)
+        with closing(sqlite3.connect(session.db, timeout=10)) as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            try:
+                snap = registry_snapshot(session.db)
+                ensure_manufacturer_table(connection)
+                with staged_catalog_assets(session.db, connection) as stage:
+                    index = ReuseIndex(session, stage, dict(snap.libs), dict(snap.parts))
+                    for row in rows:
+                        if not row.sym or not row.data.get('resistance'):
+                            alerts.append(f"{', '.join(row.refs)} • Değer veya sembol eksik")
+                            continue
+                        ipn, reason = index.part_identity(row)
+                        if reason or ipn:
+                            alerts.append(f"{', '.join(row.refs)} • {reason or f'Mevcut IPN ({ipn}) kullanıldı'}")
+                            continue
+                        dup = duplicate_code(connection, row.data)
+                        if dup:
+                            alerts.append(f"{', '.join(row.refs)} • {dup}")
+                            continue
+                        connection.execute('INSERT OR IGNORE INTO categories(name) VALUES(?)', (category,))
+                        resolved_cat = connection.execute(
+                            'SELECT name FROM categories WHERE name=? COLLATE NOCASE', (category,)
+                        ).fetchone()[0]
+                        part = {key: str(row.data.get(key) or '') for key, _ in FIELDS}
+                        part['category'] = resolved_cat
+                        original = dict(symbol=row.sid, footprint='')
+                        asset, conflict = index.select(row, 'sym')
+                        if conflict:
+                            alerts.append(f"{', '.join(row.refs)} • {conflict}")
+                            continue
+                        if asset and asset.central:
+                            part['symbol'] = asset.ref
+                        else:
+                            part['symbol'] = _store_symbol_asset(
+                                connection, stage, resolved_cat, row, asset, sources[row.key], index
+                            )
+                        new_ipn, current = _insert_new_part(connection, resolved_cat, row, part, row.data)
+                        remember_part_sources(connection, new_ipn, original, part)
+                        index.add_part(new_ipn, current)
+                        added += 1
+            except Exception:
+                connection.rollback()
+                raise
+    return added
+
+
+def import_schematic_selection(database, dbl, category, schematic, selected_items, *, remote=None, log=lambda s: None):
+    """Import selected parts from a schematic via MatchSession and ReuseIndex deduplication."""
+    from .matching import MatchSession
+
+    if remote is not None:
+        for part, refs in selected_items:
+            remote.stage_part(part, 0, schematic, refs)
+            remote.stage_part(part, 2, schematic, refs)
+
+    session = MatchSession(
+        schematic, database, dbl or (database.parent / 'ParcaKatalogu.kicad_dbl'),
+        log=log, sch=schematic, record_history=False,
+    )
+    try:
+        ref_to_row = {ref: row for row in session.rows for ref in row.refs}
+        fp_rows, sym_only_rows, matched_keys = [], [], set()
+        missing = set()
+        alerts = []
+        for part, refs in selected_items:
+            matched_for_group = []
+            for ref in refs:
+                row = ref_to_row.get(ref)
+                if row is not None and row.key not in matched_keys:
+                    matched_keys.add(row.key)
+                    matched_for_group.append(row)
+            if not matched_for_group:
+                alerts.append(f"{', '.join(refs[:4])} • Şemada eşleştirilebilir parça bulunamadı.")
+                continue
+            for row in matched_for_group:
+                row.category = category
+                for key, value in part.items():
+                    if key != 'category' and value and not row.data.get(key):
+                        row.data[key] = value
+                if row.fp is not None:
+                    fp_rows.append(row)
+                elif row.sym is not None and not row.fid:
+                    sym_only_rows.append(row)
+                else:
+                    alerts.append(
+                        f"{', '.join(row.refs)} • Footprint bulunamadı ({row.fid or 'atanmamış'})."
+                    )
+                    missing.add('footprint')
+
+        added_count = 0
+        outcomes = {}
+        if fp_rows:
+            added_rows, import_alerts, _ = import_rows(
+                session, fp_rows, log=log, skip_unavailable=True, result=outcomes
+            )
+            added_count += len(added_rows)
+            alerts.extend(import_alerts)
+        if sym_only_rows:
+            added_count += _import_symbol_only_rows(session, sym_only_rows, category, alerts)
+
+        skipped_count = max(0, len(selected_items) - added_count)
+        return added_count, skipped_count, missing, alerts
+    finally:
+        session.close()

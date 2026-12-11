@@ -11,7 +11,7 @@ import tempfile
 
 from .storage_layout import asset_root
 from .catalog_paths import portable_env
-from .catalog_data import IMPORT_FIELDS, TECH, registry_snapshot
+from .catalog_data import IMPORT_FIELDS, MAKER_ALIASES, TECH, TECH_ALIASES, registry_snapshot
 from .catalog_import import prepare_symbols
 from .common import digest, kid, need, norm, read, stamp
 from .geometry import canonical, geom, modelpaths, symbol_source
@@ -36,8 +36,8 @@ def meta(n):
     d={attrkey(a[1]):str(a[2]).strip() for a in ch(n,'property') if len(a)>2}
     get=lambda *ks:next((d[k] for k in ks if d.get(k)),'')
     out={k:get(*aliases) for k,aliases in IMPORT_FIELDS.items()}
-    out.update(resistance=field(n,'Value'),category=field(n,'Category'),description=field(n,'Description'),datasheet=field(n,'Datasheet'),maker=get('manufacturer','mfr','brand'),ipn=get('ipn','internalpartnumber','kpyipn'))
-    for k,aliases in dict(voltage=['voltage','ratedvoltage','voltagerating'],tolerance=['tolerance','tol'],power=['power','ratedpower'],dielectric=['dielectric'],tcr=['tcr'],pins=['pins'],pitch=['pitch'],locking=['locking']).items(): out[k]=get(*aliases)
+    out.update(resistance=field(n,'Value'),category=field(n,'Category'),description=field(n,'Description'),datasheet=field(n,'Datasheet'),maker=get(*MAKER_ALIASES),ipn=get('ipn','internalpartnumber','kpyipn'))
+    for k,aliases in TECH_ALIASES.items(): out[k]=get(*aliases)
     return out
 
 
@@ -58,9 +58,10 @@ def normmodels(n):
 
 
 class MatchSession:
-    def __init__(self,path,db,dbl,log=lambda s:None,sch=None):
+    def __init__(self,path,db,dbl,log=lambda s:None,sch=None,*,record_history=True):
         sch=matching_sheet(path,sch)
         self.db=Path(db).resolve(); self.dbl=Path(dbl).resolve(); self.log=log
+        self.record_history=record_history
         self.tmp=tempfile.TemporaryDirectory(prefix='KPM_scan_'); self.work=Path(self.tmp.name)
         self.P=P=Project(path,kid(),log,sch=sch); self.notes=list(P.notes); self.rows=[]; self.cache={}
         self.notes.append('Ana şema • '+str(P.sch))
@@ -124,6 +125,8 @@ class MatchSession:
                     elif ':' in fid:
                         alias,name=fid.split(':',1); typ,folder=P.libs['fp'].get(alias,('',None))
                         if typ=='KiCad' and folder and (folder/(name+'.kicad_mod')).is_file():fpfile=folder/(name+'.kicad_mod')
+                        elif (P.root / f'{alias}.pretty' / f'{name}.kicad_mod').is_file():
+                            fpfile = P.root / f'{alias}.pretty' / f'{name}.kicad_mod'
                     if fpfile:
                         fp=parse(read(fpfile))
                         if not board:models=modelpaths(fp,P.root,P.env)
@@ -209,7 +212,10 @@ class MatchSession:
     def reload(self):
         self.snap=registry_snapshot(self.db); self.cache={}
         self.model_comparison = ModelComparison()
-        with closing(history()) as h: remembered=dict(h.execute('SELECT k,ipn FROM decisions WHERE cat=?',(self.snap.cat,)))
+        remembered = {}
+        if self.record_history:
+            with closing(history()) as h:
+                remembered = dict(h.execute('SELECT k,ipn FROM decisions WHERE cat=?', (self.snap.cat,)))
         for r in self.rows:
             scores=[];data=r.data
             for i,p in self.snap.parts.items():
@@ -247,7 +253,8 @@ class MatchSession:
                 else:r.state='Aday'
             else:r.state='Eksik'
             if r.issues:r.state='İncele'
-        self.index()
+        if self.record_history:
+            self.index()
     def index(self):
         with closing(history()) as h,h:
             h.execute('DELETE FROM usage WHERE cat=? AND project=?',(self.snap.cat,str(self.P.file)))

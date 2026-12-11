@@ -25,7 +25,7 @@ from .project_files import SheetChoice
 from .project_migration import inventory, migrate
 from .repair_ui import App
 from .transfer_ui import ReviewDialog, TransferDialog
-from .widgets import bar, button, gridview, noteview
+from .widgets import action_menu, bar, button, gridview, noteview
 
 
 GUIDE="""KiCad Library & Project Manager   /   V2.8 Beta
@@ -35,7 +35,7 @@ GUIDE="""KiCad Library & Project Manager   /   V2.8 Beta
 Global kütüphaneler
 Katalog sütunu yalnız aktif veritabanındaki IPN adaylarını gösterir. Global sütunlar KiCad 10'un etkin yerel sembol ve footprint kütüphanelerini gösterir. Projeye özel tablolar global sayılmaz. Eksik yollar Tarama notları bölümündedir.
 Program bütün global isimler içinde aynı parçanın adını arar. Pin/pad ve çizim karşılaştırmasını geçen tek uygun aday veya doğru özgün bağlantı yeni kayıt için seçilir. Ad yok, farklı isimli bir eşdeğer bulunmadığını garanti etmez. Global kütüphaneler düğmesiyle farklı isimleri arayabilir, çizimleri karşılaştırabilir ve seçimi değiştirebilirsiniz.
-Geometriyle tara farklı isimlere sahip çizimleri de karşılaştırır. Sonuçlar otomatik seçilmez. Var • seçili, yeniden kullanılabilecek çizimin kaynağını gösterir. Mevcut IPN kayıtları değişmez. Yerel seçimi çizimi kataloğa alır. Başka bir bilgisayarda merkez katalog için Kütüphaneler > Bu PC’ye global bağla seçeneğini çalıştırın. Global 3D sütunu footprint model bağlantılarını ve dosya adaylarını gösterir. Dosya adı mekanik uygunluk garantisi vermez. Model konumunu ayrıca inceleyin.
+Geometriyle tara farklı isimlere sahip çizimleri de karşılaştırır. Sonuçlar otomatik seçilmez. Var • seçili, yeniden kullanılabilecek çizimin kaynağını gösterir. Mevcut IPN kayıtları değişmez. Yerel seçimi çizimi kataloğa alır. Başka bir bilgisayarda merkez katalog için Kütüphaneler > KiCad bağlantıları > Bu PC’ye global bağla seçeneğini çalıştırın. Global 3D sütunu footprint model bağlantılarını ve dosya adaylarını gösterir. Dosya adı mekanik uygunluk garantisi vermez. Model konumunu ayrıca inceleyin.
 
 2. Proje tara ile .kicad_pro dosyasını seçin. Aynı adlı şema yoksa program alt dizinlerde de proje kök kimliğini arar. Kesin eşleşme yoksa ana .kicad_sch dosyasını elle seçin. PCB, proje dosyasının adıyla aranır. Okunan dosyaları Tarama notları bölümünde görebilirsiniz. Kopyada dosya adları korunur. Güç sembolleri, BOM dışı parçalar ve yalnız PCB'de bulunan mekanik öğeler ticari listeye alınmaz. Bunlar için yerel onarım kullanılabilir.
 
@@ -67,12 +67,19 @@ class ProjectsTab(ttk.Frame):
         top=bar(self);ttk.Label(top,textvariable=self.title,font=('Segoe UI',15,'bold'),foreground='#15566a').pack(side='left')
         button(top,'Yardım',lambda:noteview(self,'Kullanım',GUIDE),side='right');button(top,'Yerel onarım',self.localrepair,side='right');button(top,'Katalog klasörü değiştir',self.changebase,side='right')
         ttk.Label(self,text='Aktif veritabanı   '+str(db),foreground='#486270').pack(anchor='w')
-        t=bar(self);button(t,'Proje tara',self.choose,'KPM.TButton');button(t,'Klasör tara',self.batch);button(t,'Proje geçmişi / Nerede kullanılıyor?',self.usage);button(t,'Katalogla tekrar eşleştir',self.reload);button(t,'Geometriyle tara',self.deep);button(t,'CSV',self.csv);button(t,'Tarama notları',self.notes)
+        t = bar(self)
+        button(t, 'Proje tara', self.choose, 'KPM.TButton')
+        button(t, 'Klasör tara', self.batch)
+        button(t, 'Proje geçmişi / Nerede kullanılıyor?', self.usage)
+        self.scan_tools = action_menu(t, 'Tarama işlemleri', (
+            ('Katalogla tekrar eşleştir', self.reload), ('Geometriyle tara', self.deep),
+            ('Tarama notları', self.notes), ('CSV olarak kaydet', self.csv)))
+        self.scan_tools.pack(side='left', padx=3)
         ttk.Label(self,textvariable=self.stats,font=('Segoe UI',10,'bold')).pack(anchor='w',pady=4)
         t=bar(self);ttk.Label(t,text='Ara   ').pack(side='left');ttk.Entry(t,textvariable=self.query,width=31).pack(side='left',ipady=3)
         ttk.Combobox(t,textvariable=self.mode,values=['Tümü','Katalog adayı yok','Güçlü','Aday','Çoklu aday','Fark var','İncele','Onaylı','3D eksik','Onaysız','Global sembol bağlı','Global footprint bağlı','Global sembol incele','Global footprint incele','Global 3D eksik'],state='readonly',width=23).pack(side='left',padx=6)
-        button(t,'Global kütüphaneler',self.globals)
-        button(t,'Güçlü adayları onayla',self.strong)
+        self.global_button = button(t,'Global kütüphaneler',self.globals)
+        self.strong_button = button(t,'Güçlü adayları onayla',self.strong)
         filters = bar(self)
         self.category_filter = RowFilter(filters, 'Kategori', 'Tüm kategoriler', 'Kategorisiz', 23, self.fill)
         self.footprint_filter = RowFilter(
@@ -83,7 +90,10 @@ class ProjectsTab(ttk.Frame):
         ttk.Label(self,textvariable=self.status,wraplength=1100).pack(side='bottom',anchor='w')
         t=ttk.Frame(self);t.pack(side='bottom',fill='x',pady=4)
         ttk.Checkbutton(t,text='Hibrit • Eşleşmeyenleri yerel kütüphanede tut',variable=self.hybrid).pack(side='left')
-        button(t,'Proje kopyası oluştur',self.output_project,'KPM.TButton','right');button(t,'Son rapor',self.report,side='right')
+        self.output_button = button(t,'Proje kopyası oluştur',self.output_project,'KPM.TButton','right')
+        self.report_button = button(t,'Son rapor',self.report,side='right')
+        for control in (self.scan_tools, self.global_button, self.strong_button, self.output_button, self.report_button):
+            control.state(['disabled'])
         t=ttk.Frame(self);t.pack(side='bottom',fill='x',pady=4)
         self.transfer_button = button(t, 'İşaretlenenleri aktar', self.import_selected, 'KPM.TButton')
         self.clear_button = button(t, 'İşaretleri temizle', self.clear_marks)
@@ -227,8 +237,14 @@ class ProjectsTab(ttk.Frame):
         self.stats.set(f'{sum(len(r.refs) for r in S.rows)} yerleşim     /     {len(S.rows)} grup     /     {sum(not r.candidates for r in S.rows)} adaysız     /     {sum(bool(r.approved) for r in S.rows)} onaylı     /     {len(rows)} görünür')
         self.update_marks()
         self.detail()
+        self.scan_tools.state(['!disabled'])
+        self.report_button.state(['!disabled' if self.output else 'disabled'])
+        self.output_button.state(['!disabled' if any(r.approved for r in S.rows) else 'disabled'])
+        can_approve = any(S.rows[int(i)].strong and not S.rows[int(i)].approved for i, _, _ in rows)
+        self.strong_button.state(['!disabled' if can_approve else 'disabled'])
     def detail(self):
         rows=self.selected()
+        self.global_button.state(['!disabled' if len(rows) == 1 else 'disabled'])
         if not rows:
             message = 'Bu filtrelerle eşleşen parça yok.' if self.S and not self.tv.get_children() else 'Satır seçin.'
             self.detailtext.set(message)
@@ -418,6 +434,7 @@ class ProjectsTab(ttk.Frame):
             self.start(lambda log:migrate(self.S,parent,hybrid,log),self.saved)
     def saved(self,result):
         dest,self.output,warnings=result;self.status.set('Kopya hazır • '+str(dest))
+        self.report_button.state(['!disabled'])
         if mb.askyesno('İnceleme gerekli' if warnings else 'Kopya oluşturuldu',str(dest)+'\n\n'+'\n'.join(warnings[:10])+'\nNet karşılaştırması geçti. Rapor açılsın mı?'):self.report()
         if hasattr(os,'startfile'):os.startfile(str(dest))
     def report(self):

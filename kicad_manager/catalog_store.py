@@ -18,8 +18,14 @@ from .catalog_assets import (
     category_asset_stem,
     store_catalog_asset,
 )
-from .catalog_data import catalog_asset_reference, catalog_id, ipn_token, remember_part_sources
-from .common import HOME, file_atomic, kid, need, put
+from .catalog_data import (
+    catalog_asset_reference,
+    catalog_id,
+    ensure_manufacturer_table,
+    ipn_token,
+    remember_part_sources,
+)
+from .common import HOME, apply_files, file_atomic, kid, need, put, stamp
 from .kicad_assets import find_asset_library
 from .library_tables import project_library_table
 
@@ -74,6 +80,7 @@ def prepare_catalog(root, seed=None, connection_folder=None):
             "PRIMARY KEY(first_id, second_id), CHECK(first_id < second_id))"
         )
         connection.execute("CREATE INDEX IF NOT EXISTS alternative_second ON part_alternatives(second_id)")
+        ensure_manufacturer_table(connection)
     config = {
         "meta": {"version": 0},
         "name": "ParcaKatalogu",
@@ -314,21 +321,14 @@ def bind_catalog_project(database, dbl, project):
             asset = destination / kind / filename
             if asset.exists():
                 (sym if kind == "symbols" else fp).append((alias, "KiCad", asset))
-        changes = []
+        changes = {}
         for filename, root_name, entries in (("sym-lib-table", "sym_lib_table", sym), ("fp-lib-table", "fp_lib_table", fp)):
             if entries:
                 path = project.parent / filename
                 updated = project_library_table(path, root_name, entries)
                 if not path.exists() or path.read_text(encoding="utf-8-sig") != updated:
-                    changes.append((path, updated))
-        for path, updated in changes:
-            with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
-                temporary = Path(stream.name)
-                stream.write(updated.encode("utf-8"))
-            try:
-                temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
+                    changes[path] = updated.encode("utf-8")
+        apply_files(changes, HOME / "backups" / ("project_bind_" + stamp()), commit=connection.commit)
     return missing_count
 
 
@@ -336,9 +336,18 @@ def openbase(path):
     path = Path(path).resolve()
     direct = path if (path/'parts.sqlite').is_file() and not (path/LAYOUT_MARKER).exists() and path.name.casefold() != CENTRAL_DIR.casefold() else None
     central_parent = path.parent if direct else path
-    if (path.parent.parent / LAYOUT_MARKER).exists() and path.parent.name == 'catalogs':
-        central_parent = path.parent.parent
-    registry = initialize_registry(central_parent, direct)
-    database, dbl = registry.open(registry.state['active'])
+    if (path.parent.parent / LAYOUT_MARKER).is_file() and path.parent.name.casefold() == 'catalogs':
+        registry = LibraryRegistry(path.parent.parent)
+        key = path.name.lower()
+        entry = registry.state['libraries'].get(key)
+        need(entry is not None and registry.folder(key) == path, 'Seçilen katalog kayıtlı değil.')
+        need(not entry.get('archived'), 'Önce kütüphaneyi arşivden çıkar.')
+    else:
+        registry = initialize_registry(central_parent, direct)
+        key = registry.state['active']
+    database, dbl = registry.open(key)
+    if key != registry.state['active']:
+        registry.state['active'] = key
+        registry.save()
     file_atomic(HOME/'last.json', json.dumps({'base':str(registry.base)}).encode('utf8'))
     return database, dbl, registry

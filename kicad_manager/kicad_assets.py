@@ -8,7 +8,7 @@ import re
 import subprocess
 import tempfile
 
-from .common import kid
+from .common import kicad_config_dir, kicad_python, kid
 from .library_tables import env_for, global_tables
 from .sexpr import sexpr_children
 
@@ -81,7 +81,7 @@ def asset_source_path(value, project, standard):
 
 def find_asset_library(alias, kind, project, standard):
     filename = "sym-lib-table" if kind == "symbols" else "fp-lib-table"
-    user_config = Path(os.environ.get("APPDATA") or Path.home()) / "kicad" / "10.0"
+    user_config = kicad_config_dir()
     for config in (project, user_config):
         if config is None or not (config / filename).is_file():
             continue
@@ -118,8 +118,7 @@ def project_board_footprint(schematic, entry, refs):
 
 @lru_cache(maxsize=64)
 def extract_board_footprint(board, modified, entry, refs):
-    programs = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-    python = programs / "KiCad" / "10.0" / "bin" / "python.exe"
+    python = kicad_python()
     script = '''
 import json
 import sys
