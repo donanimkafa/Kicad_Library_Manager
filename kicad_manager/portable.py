@@ -215,10 +215,57 @@ def generated_tables(db):
     return out
 
 
+def direct_catalog_tables(db):
+    """Publish managed aliases when the user registered the database library directly."""
+    env, cfg = env_for(db.parent, kid())
+    sym_table = cfg / 'sym-lib-table'
+    if not sym_table.is_file():
+        return {}
+    dbl = (db.parent / 'ParcaKatalogu.kicad_dbl').resolve()
+    registered = any(
+        typ == 'Database' and path.resolve() == dbl
+        for typ, path in global_tables(db.parent, kid(), 'sym', []).values()
+    )
+    if not registered or not dbl.is_file():
+        return {}
+    connection = json.loads(read(dbl))['source']['connection_string']
+    target = re.search(r'(?:^|;)\s*Database=([^;]+)', connection, re.I)
+    if not target or expand(target[1], env, dbl.parent).resolve() != db.resolve():
+        return {}
+    changes = {}
+    catalog_env = {rootvar(catalog_key(db)): str(db.parent)}
+    for kind, items in managed_entries(db).items():
+        if not items:
+            continue
+        path = cfg / (kind + '-lib-table')
+        known = global_tables(db.parent, kid(), kind, [])
+        entries = []
+        for alias, typ, uri in items:
+            # Direct bindings work without this catalog's portable environment variables.
+            asset = expand(uri, catalog_env, db.parent).resolve()
+            if alias in known:
+                existing_type, location = known[alias]
+                need(existing_type == typ and location.resolve() == asset,
+                     'Aynı ad başka kaynağa bağlı • ' + alias)
+                continue
+            entries.append((alias, typ, asset.as_posix()))
+        if entries:
+            if not path.exists():
+                standard = kid().parent / 'share' / 'kicad' / 'template' / path.name
+                if standard.is_file():
+                    entries.insert(0, ('KiCad', 'Table', standard.as_posix()))
+            changes[path] = table_merge(path, kind, entries).encode('utf8')
+    return changes
+
+
 def refresh_portable(db, *, normalize=True):
-    if not installed(db):return ''
     try:
         backup=HOME/'backups'/('portable_'+stamp())
+        if not installed(db):
+            changes = direct_catalog_tables(db)
+            if changes and apply_files(changes, backup/'tables'):
+                return ' • KiCad sembol ve footprint bağlantıları güncellendi. Açık KiCad oturumunu yeniden başlatın.'
+            return ''
         notes=normalize_catalog(db,backup) if normalize else []
         apply_files(generated_tables(db),backup/'tables')
         return ' • Global tablolar güncellendi.'+(' Model uyarıları için kütüphane kontrolünü açın.' if notes else '')

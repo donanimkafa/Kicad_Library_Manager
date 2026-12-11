@@ -29,6 +29,7 @@ from .kicad_assets import footprint_model, stock_footprints, stock_symbols
 from .portable import refresh_portable
 from .schematic_import_ui import GitHubImportDialog, SchematicImportDialog
 from .supplier_ui import FIELD_SUPPLIERS, choose_supplier_code
+from .supplier_fields import product_fields, symbol_defaults
 from .widgets import action_menu, asset_warning, noteview
 
 
@@ -154,13 +155,34 @@ class CatalogWindow:
     def search_supplier(self, field):
         query = next((self.fields[key].get().strip() for key in ("mpn", field, "resistance")
                       if self.fields[key].get().strip()), "")
-        def apply_product(product):
-            self.fields[field].set(product.code)
-            mpn = (product.mpn or "").strip()
-            if mpn:
-                self.fields["mpn"].set(mpn)
+        choose_supplier_code(self.window, field, query, lambda product: self.apply_product(field, product),
+                             self.apply_footprint)
 
-        choose_supplier_code(self.window, field, query, apply_product, self.apply_footprint)
+    def apply_product(self, field, product):
+        values = product_fields(product, field)
+        self.supplier_mpn = values.get("mpn")
+        directory = Path(os.environ.get("KICAD10_SYMBOL_DIR") or kicad_share() / "symbols")
+        fp_dir = Path(os.environ.get("KICAD10_FOOTPRINT_DIR") or kicad_share() / "footprints")
+        note = ""
+        if values.get("mpn"):
+            try:
+                if "symbol" not in self.standard_libraries:
+                    self.standard_libraries["symbol"] = stock_symbols(directory)
+                defaults = symbol_defaults(directory, self.standard_libraries["symbol"], values["mpn"])
+                current_symbol = self.fields["symbol"].get().strip()
+                if current_symbol and defaults.get("symbol") != current_symbol:
+                    defaults = {}
+                for key, value in defaults.items():
+                    values.setdefault(key, value)
+            except (OSError, UnicodeError, ValueError) as exc:
+                note = f" KiCad kütüphanesi okunamadı: {exc}"
+        for key, value in values.items():
+            if key in (field, "mpn") or not self.fields[key].get().strip():
+                if key == "footprint":
+                    self.apply_footprint(fp_dir, value)
+                else:
+                    self.fields[key].set(value)
+        self.status.set("Ürün bilgileri forma aktarıldı. Kaydetmeden önce kontrol edin." + note)
 
     def choose_library_entry(self, field):
         label, variable, folder, index = {
@@ -253,6 +275,7 @@ class CatalogWindow:
                 ).fetchone()
                 maker = maker_row[0] if maker_row else ""
         if row:
+            self.supplier_mpn = None
             self.selected = selection[0]
             self.ipn.set(self.selected)
             for (column, _), value in zip(FIELDS, row):
@@ -276,6 +299,7 @@ class CatalogWindow:
         self.fields["category"].set(self.category)
 
     def duplicate(self):
+        self.supplier_mpn = None
         self.selected = None
         self.ipn.set("Kaydederken atanır")
         self.table.selection_remove(*self.table.selection())
@@ -402,21 +426,24 @@ class CatalogWindow:
                 if duplicate:
                     raise ValueError(duplicate)
                 change_assets = saved is None or any(part[key] != saved[key] for key in fields)
+                new_record = not ipn
+                if new_record:
+                    mpn = original["mpn"] if original["mpn"] == getattr(self, "supplier_mpn", None) else ""
+                    ipn = next_ipn(connection, original["category"], original["resistance"],
+                                   original["footprint"], original["symbol"], mpn=mpn)
                 with (staged_catalog_assets(self.database, connection) if change_assets else nullcontext()) as stage:
                     if change_assets:
                         part["id"] = ipn
                         missing = collect_catalog_assets(self.database, part, connection=connection, destination=stage)
                         require_catalog_assets(missing, explicit_model=bool(original["model_3d"]))
                     values = [part[column] for column, _ in FIELDS]
-                    if ipn:
+                    if not new_record:
                         assignments = ", ".join(f"{column} = ?" for column, _ in FIELDS)
                         connection.execute(
                             f"UPDATE resistors SET {assignments}, technical_data = ? WHERE id = ?",
                             (*values, technical_json, ipn)
                         )
                     else:
-                        ipn = next_ipn(connection, original["category"], original["resistance"],
-                                       original["footprint"], original["symbol"])
                         placeholders = ", ".join("?" for _ in range(len(values) + 2))
                         connection.execute(
                             f"INSERT INTO resistors (id, {self.columns}, technical_data) VALUES ({placeholders})",

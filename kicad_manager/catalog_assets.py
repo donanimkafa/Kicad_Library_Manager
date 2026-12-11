@@ -5,17 +5,18 @@ from functools import lru_cache
 from pathlib import Path
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import tempfile
 import threading
 
 from .storage_layout import asset_files, asset_prefix, asset_root, copy_assets
-from .common import HOME, apply_files, digest, kicad_share, need, stamp
-from .catalog_data import catalog_asset_reference, ipn_token
-from .library_tables import expand
+from .common import HOME, apply_files, digest, kid, kicad_share, need, stamp
+from .catalog_data import catalog_asset_reference, ipn_token, register_global_sources
+from .library_tables import expand, global_tables
 from .catalog_paths import portable_env, catalog_key, installed, liburi
-from .kicad_assets import asset_source_path, find_asset_library, project_board_footprint
+from .kicad_assets import asset_source_path, find_asset_library, footprint_model, project_board_footprint
 from .sexpr import sexpr_children
 
 
@@ -289,6 +290,8 @@ def collect_catalog_assets(database, part, schematic=None, refs=(), connection=N
     linked=()
     if connection is not None and connection.execute("SELECT 1 FROM sqlite_master WHERE name='kpm_global_links'").fetchone():
         linked=connection.execute('SELECT symbol,footprint,model FROM kpm_global_links WHERE id=?',(part.get('id',''),)).fetchone() or ()
+    direct = ["", ""]
+    direct_model = ""
     for key, kind in (("symbol", "symbols"), ("footprint", "footprints")):
         reference = part[key]
         if not reference:
@@ -297,12 +300,34 @@ def collect_catalog_assets(database, part, schematic=None, refs=(), connection=N
         if not separator or not alias or not name or any(mark in alias + name for mark in "/\\"):
             missing.add(key)
             continue
-        if linked and reference==linked[0 if key=='symbol' else 1]:
+        index = 0 if key == "symbol" else 1
+        if linked and reference == linked[index] and (key == "symbol" or part["model_3d"] == linked[2]):
+            direct[index] = reference
+            if key == "footprint":
+                direct_model = linked[2]
             continue
         managed = connection.execute(
             "SELECT filename FROM catalog_libraries WHERE alias = ? AND kind = ?", (alias, kind)
         ).fetchone() if connection is not None else None
         library = destination / kind / managed[0] if managed else find_asset_library(alias, kind, project, standard)
+        if connection is not None and not managed and schematic is None and library and library.exists():
+            table, suffix, variable = (("sym", ".kicad_sym", "KICAD10_SYMBOL_DIR") if key == "symbol"
+                                       else ("fp", ".pretty", "KICAD10_FOOTPRINT_DIR"))
+            stock = Path(os.environ.get(variable) or standard / kind)
+            registered = global_tables(database.parent, kid(), table, []).get(alias)
+            if (registered and registered[0] == "KiCad"
+                    and registered[1].resolve() == library.resolve() == (stock / (alias + suffix)).resolve()):
+                if key == "symbol" and library.is_file() and name in read_symbol_nodes(library, library.stat().st_mtime_ns):
+                    direct[index] = reference
+                    continue
+                if key == "footprint" and (library / (name + ".kicad_mod")).is_file():
+                    default_model = footprint_model(stock, reference)
+                    if (not part["model_3d"] or part["model_3d"] == default_model) and (
+                            not default_model or (model_file := asset_source_path(default_model, database.parent, standard))
+                            and model_file.is_file()):
+                        direct[index] = reference
+                        direct_model = part["model_3d"] = default_model
+                        continue
         if kind == "symbols":
             if managed and library.is_file():
                 if name not in read_symbol_nodes(library, library.stat().st_mtime_ns):
@@ -326,7 +351,7 @@ def collect_catalog_assets(database, part, schematic=None, refs=(), connection=N
             footprint_content, footprint_name = content, name
             model_paths = footprint_model_references(content)
     resolved = {}
-    if not (linked and part['model_3d']==linked[2] and (linked[1] or str(linked[2]).startswith('$'))):
+    if not direct[1] and not (linked and part['model_3d']==linked[2] and str(linked[2]).startswith('$')):
         part["model_3d"] = resolve_catalog_model(
             database, project, standard, part["model_3d"], model_paths, missing, resolved, destination=destination
         )
@@ -336,6 +361,11 @@ def collect_catalog_assets(database, part, schematic=None, refs=(), connection=N
         stored = store_catalog_asset(footprint_folder, f"{footprint_name}.kicad_mod", footprint_content)
         if connection is not None:
             part["footprint"] = catalog_asset_reference(connection, "footprints", stored.parent, stored.stem)
+    if part.get("id") and connection is not None:
+        if any(direct):
+            register_global_sources(connection, part["id"], *direct, direct_model)
+        elif linked:
+            connection.execute("DELETE FROM kpm_global_links WHERE id=?", (part["id"],))
     return missing
 
 

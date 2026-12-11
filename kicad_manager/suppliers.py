@@ -22,6 +22,7 @@ class Product:
     details: dict = field(default_factory=dict)
     image_url: str = ""
     product_url: str = ""
+    datasheet: str = ""
 
     def summary(self):
         return self.code, self.mpn, self.description, self.stock
@@ -101,7 +102,8 @@ def mouser(query, credentials):
             details[attr.get("AttributeName")] = attr.get("AttributeValue")
         rows.append(Product(part.get("MouserPartNumber"), part.get("ManufacturerPartNumber"),
                             part.get("Description"), part.get("Availability"), details,
-                            part.get("ImagePath") or "", part.get("ProductDetailUrl") or ""))
+                            part.get("ImagePath") or "", part.get("ProductDetailUrl") or "",
+                            part.get("DataSheetUrl") or ""))
     return rows
 
 
@@ -128,7 +130,7 @@ def digikey(query, credentials):
             rows.append(Product(variant.get("DigiKeyProductNumber"), part.get("ManufacturerProductNumber"),
                          (part.get("Description") or {}).get("ProductDescription"),
                          variant.get("QuantityAvailableforPackageType"), details,
-                         part.get("PhotoUrl") or "", part.get("ProductUrl") or ""))
+                         part.get("PhotoUrl") or "", part.get("ProductUrl") or "", part.get("DatasheetUrl") or ""))
     return rows
 
 
@@ -137,10 +139,11 @@ def lcsc(query, credentials):
     rows = []
     for row in result["components"]:
         code = "C" + str(row["lcsc"]).upper().removeprefix("C")
-        details = {"Kılıf": row.get("package"), "Birim fiyat (USD)": row.get("price"),
+        details = {"Üretici": row.get("manufacturer"), "Kılıf": row.get("package"), "Birim fiyat (USD)": row.get("price"),
                    "Stok kontrol tarihi": row.get("stock_checked_at")}
         rows.append(Product(code, row.get("mfr"), row.get("description"), row.get("stock"), details,
-                            product_url=f"https://www.lcsc.com/product-detail/{code}.html"))
+                            product_url=f"https://www.lcsc.com/product-detail/{code}.html",
+                            datasheet=row.get("datasheet") or ""))
     return rows
 
 

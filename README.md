@@ -30,7 +30,9 @@ Sağ paneldeki sembol, footprint ve 3B model önizlemeleri kartın boyutuna sı�
 
 ## Tedarikçi arama
 
-Kategori içindeki parça formunda **LCSC**, **Mouser** veya **DigiKey** alanının yanındaki **Ara** düğmesine basın. Arama formdaki MPN ile başlar ve sonuçlarda aynı MPN varsa ilk eşleşme seçilir. MPN boşsa tedarikçi kodu, o da boşsa parça değeri kullanılır. Seçilen ürünün fotoğrafı ve özellikleri sağda görünür. **Kodu alana aktar** tedarikçi kodunu ve varsa MPN’yi forma yazar. Değişikliği **Kaydet** ile onaylayın.
+Parça formunda **LCSC**, **Mouser** veya **DigiKey** alanının yanındaki **Ara** düğmesine basın. Arama öncelikle MPN’yi, ardından tedarikçi kodunu veya parça değerini kullanır. **Ürün bilgilerini forma aktar** seçilen tedarikçi kodunu ve MPN’yi yazar. Üründe bulunan üretici, açıklama ve veri sayfası boş alanlara aktarılır. Değer boşsa MPN kullanılır. Kurulu KiCad kütüphanesinde tek bir uyumlu sembol bulunursa sembol, varsayılan footprint ve varsa 3B model forma eklenir. Çizimleri kontrol edip **Kaydet** düğmesine basın.
+
+Bağımsız **Tedarikçi Arama** ekranında **Parça formuna aktar** ile eşleşen katalog kaydını açabilir veya yeni kayıt oluşturabilirsiniz. Yeni tedarikçi kaydında IPN üretimi MPN’yi temel alır. Var olan parçanın IPN’si korunur.
 
 Ürün fotoğrafları için uygulamayı çalıştıran Python ortamında `python -m pip install Pillow` komutunu çalıştırın.
 

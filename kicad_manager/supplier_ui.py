@@ -47,7 +47,7 @@ def choose_supplier_code(parent, field, query, apply_product, apply_footprint=No
 
 
 class SupplierTab(ttk.Frame):
-    def __init__(self, parent, source=None, on_select=None, on_footprint=None):
+    def __init__(self, parent, source=None, on_select=None, on_footprint=None, on_catalog=None):
         super().__init__(parent, padding=12)
         self.on_select = on_select
         self.products = {}
@@ -87,9 +87,19 @@ class SupplierTab(ttk.Frame):
         self.table.bind("<<TreeviewSelect>>", self.show_product)
         actions = ttk.Frame(self)
         actions.pack(fill="x", pady=6)
-        self.use = ttk.Button(actions, text="Kodu alana aktar" if on_select else "Tedarikçi kodunu kopyala",
+        self.use = ttk.Button(actions, text="Ürün bilgilerini forma aktar" if on_select else "Tedarikçi kodunu kopyala",
                               command=self.copy_code, state="disabled")
         self.use.pack(side="left")
+        self.new_part = None
+        if on_catalog:
+            def open_form():
+                product = self.selected_product()
+                if product:
+                    source_name = self.table.item(self.table.selection()[0], "values")[0]
+                    field = next(key for key, name in FIELD_SUPPLIERS.items() if name == source_name)
+                    on_catalog(field, product)
+            self.new_part = ttk.Button(actions, text="Parça formuna aktar", command=open_form, state="disabled")
+            self.new_part.pack(side="left", padx=4)
         self.suggest = ttk.Button(actions, text="Footprint öner", command=self.suggest_footprint, state="disabled")
         self.suggest.pack(side="left", padx=6)
         self.status = tk.StringVar(self)
@@ -152,6 +162,8 @@ class SupplierTab(ttk.Frame):
         source = self.table.item(self.table.selection()[0], "values")[0] if product else ""
         self.detail.show(product, source)
         self.use.state(["!disabled" if product and product.code else "disabled"])
+        if self.new_part:
+            self.new_part.state(["!disabled" if product else "disabled"])
         self.suggest.state(["!disabled" if product else "disabled"])
         if product:
             self.after(150, self.load_photo, self.photo_request, product)

@@ -1,10 +1,27 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from kicad_manager import suppliers
+from kicad_manager.supplier_fields import product_fields, symbol_defaults
 
 
 class SupplierTests(unittest.TestCase):
+    def test_supplier_fields_and_unique_symbol(self):
+        product = suppliers.Product("C123", "STM32F103C8T6TR", "MCU", 3,
+                                    {"Üretici": "STMicroelectronics"}, datasheet="https://example.org/data.pdf")
+        fields = product_fields(product, "lcsc")
+        self.assertEqual((fields["lcsc"], fields["maker"], fields["resistance"], fields["datasheet"]),
+                         ("C123", "STMicroelectronics", product.mpn, product.datasheet))
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "MCU.kicad_sym").write_text('(kicad_symbol_lib (symbol "Base" (property "Footprint" "P:Q"))'
+                                                ' (symbol "STM32F103C8Tx" (extends "Base")))', encoding="utf8")
+            ref = "MCU:STM32F103C8Tx"
+            self.assertEqual(symbol_defaults(root, [ref], product.mpn), {"symbol": ref, "footprint": "P:Q"})
+            self.assertEqual(symbol_defaults(root, [ref, "Other:STM32F103C8Tx"], product.mpn), {})
+            self.assertEqual(symbol_defaults(root, [ref], "STM32F103CBT6"), {})
     @patch.object(suppliers, "request_json")
     def test_mouser(self, request):
         request.return_value = {"SearchResults": {"Parts": [{"MouserPartNumber": "A-1",

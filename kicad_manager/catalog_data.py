@@ -65,7 +65,7 @@ def ipn_token(value):
     return re.sub(r"[^A-Z0-9]+", "-", ascii_text).strip("-")
 
 
-def next_ipn(connection, category, value, footprint, symbol):
+def next_ipn(connection, category, value, footprint, symbol, *, mpn=""):
     category_code = ipn_token(category)
     prefix = {
         "RESISTOR": "RES", "RESISTORS": "RES", "DIRENC": "RES", "DIRENCLER": "RES",
@@ -76,6 +76,8 @@ def next_ipn(connection, category, value, footprint, symbol):
     package_code = chip_size[1] if chip_size else ipn_token(package)
     value_code = ipn_token(value) or ipn_token(symbol.partition(":")[2]) or "ITEM"
     base = "-".join(filter(None, (prefix, value_code, package_code)))
+    if mpn:
+        base = mpn if re.fullmatch(r"[a-zA-Z0-9_.+-]+", mpn) else ipn_token(mpn) or base
     ipn = base
     suffix = 2
     while connection.execute("SELECT 1 FROM resistors WHERE id = ? COLLATE NOCASE", (ipn,)).fetchone():
@@ -103,6 +105,12 @@ def catalog_asset_reference(connection, kind, path, item):
         (alias, kind, path.name),
     )
     return f"{alias}:{item}"
+
+
+def register_global_sources(connection, ipn, symbol, footprint, model):
+    connection.execute("CREATE TABLE IF NOT EXISTS kpm_global_links(id TEXT PRIMARY KEY,symbol TEXT,footprint TEXT,model TEXT)")
+    connection.execute("CREATE TRIGGER IF NOT EXISTS kpm_remove_links AFTER DELETE ON resistors BEGIN DELETE FROM kpm_global_links WHERE id=OLD.id; END")
+    connection.execute("INSERT OR REPLACE INTO kpm_global_links VALUES (?,?,?,?)", (ipn, symbol, footprint, model))
 
 
 def remember_part_sources(connection, ipn, original, mapped):

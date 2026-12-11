@@ -172,11 +172,17 @@ def copy_linked_drawings(database):
     standard = kid().parent / "share/kicad"
     with closing(sqlite3.connect(database)) as connection, connection:
         owned = {row[0] for row in connection.execute("SELECT alias FROM catalog_libraries")}
+        links = {}
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE name='kpm_global_links'").fetchone():
+            links = {ipn: {"symbol": sym, "footprint": fp} for ipn, sym, fp in
+                     connection.execute("SELECT id,symbol,footprint FROM kpm_global_links")}
         rows = connection.execute("SELECT id, category, symbol, footprint FROM resistors").fetchall()
         for ipn, category, symbol, footprint in rows:
             original = {"symbol": symbol, "footprint": footprint}
             updated = original.copy()
             for field, kind in (("symbol", "symbols"), ("footprint", "footprints")):
+                if links.get(ipn, {}).get(field) == original[field]:
+                    continue
                 alias, _, name = original[field].partition(":")
                 if not alias or not name or alias in owned or not re.fullmatch(r"[^:/\\]+", name):
                     continue

@@ -460,11 +460,18 @@ class ProjectsTab(ttk.Frame):
                 except Exception as e:results.append(str(p)+' • '+str(e))
             return results
         self.start(scan,lambda z:(self.status.set('Klasör taraması tamamlandı.'),noteview(self,'Klasör taraması','\n'.join(z) or 'Proje bulunamadı.')))
-    def usage(self):
+    def usage(self, ipn=None):
         cat=registry_snapshot(self.db).cat
         with closing(history()) as h:
-            rows=list(h.execute('SELECT project,refs,ipn,stamp FROM usage WHERE cat=? ORDER BY project,refs',(cat,)))
+            query='SELECT project,refs,ipn,stamp FROM usage WHERE cat=?'
+            params=(cat,)
+            if ipn is not None:
+                query+=' AND ipn=?'
+                params+=(ipn,)
+            rows=list(h.execute(query+' ORDER BY project,refs',params))
         w=tk.Toplevel(self);w.title('Nerede kullanılıyor? • Son yerel tarama');w.geometry('990x510')
+        if ipn:
+            ttk.Label(w,text=f'{ipn} · '+(f'{len(rows)} kullanım kaydı' if rows else 'Yerel tarama geçmişinde kullanım bulunamadı.'),padding=8).pack(anchor='w')
         t=bar(w);ttk.Label(t,text='IPN, proje veya referans   ').pack(side='left');query=tk.StringVar();ttk.Entry(t,textvariable=query,width=40).pack(side='left')
         table=gridview(w,['IPN / güçlü aday','Referanslar','Proje','Tarama'],[240,170,410,120])
         def fill(*_):

@@ -33,7 +33,7 @@ def card(parent):
 
 
 class CatalogBrowser(tk.Frame):
-    def __init__(self, parent, database, edit, add, import_project, supplier):
+    def __init__(self, parent, database, edit, add, import_project, supplier, usage):
         super().__init__(parent, bg=PAPER)
         self.database, self.edit, self.supplier = database, edit, supplier
         self.worker = ThreadPoolExecutor(max_workers=2)
@@ -132,8 +132,13 @@ class CatalogBrowser(tk.Frame):
         self.title.pack(fill="x", padx=14, pady=(14, 0))
         self.subtitle = label(right, color=MUTED)
         self.subtitle.pack(fill="x", padx=14, pady=(0, 10))
-        self.edit_button = ttk.Button(right, text="Parçayı düzenle", style="Accent.TButton", command=self.open_part)
-        self.edit_button.pack(side="bottom", fill="x", padx=12, pady=10)
+        footer = tk.Frame(right, bg="white")
+        footer.pack(side="bottom", fill="x", padx=12, pady=10)
+        footer.columnconfigure((0, 1), weight=1, uniform="action")
+        self.edit_button = ttk.Button(footer, text="Düzenle", style="Accent.TButton", command=self.open_part)
+        self.edit_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.usage_button = ttk.Button(footer, text="Nerede kullanılıyor?", command=lambda: usage(self.current))
+        self.usage_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
         self.detail = tk.Frame(right, bg="white")
         self.detail.pack(fill="both", expand=True, padx=12)
         self.query.trace_add("write", self.filter)
@@ -212,6 +217,7 @@ class CatalogBrowser(tk.Frame):
             child.destroy()
         p = self.snap.parts.get(ipn)
         self.edit_button.state(["!disabled" if p else "disabled"])
+        self.usage_button.state(["!disabled" if p else "disabled"])
         self.title.configure(text=(p["mpn"] or p["resistance"] or ipn) if p else "Parça ayrıntıları")
         self.subtitle.configure(text=(p["maker"] or p["category"]) if p else "Listeden bir parça seçin.")
         if not p:
@@ -237,52 +243,70 @@ class CatalogBrowser(tk.Frame):
             line.pack(fill="x")
             switches[page] = button, line
         show(general_page)
+        tk.Button(tabs, text="Alternatifler", relief="flat", bd=0, bg="white", fg=MUTED,
+                  font=("Segoe UI", 10, "bold"), padx=8, pady=5,
+                  command=lambda: AlternativesDialog(self.winfo_toplevel(), self.database, ipn)).pack(side="left")
         canvas = tk.Canvas(general_page, bg="white", highlightthickness=0, width=1, height=1)
         scroll = ttk.Scrollbar(general_page, command=canvas.yview)
-        def set_scroll(first, last):
-            scroll.set(first, last)
-            if float(first) <= 0 and float(last) >= 1:
-                scroll.pack_forget()
-            elif not scroll.winfo_manager():
-                scroll.pack(side="right", fill="y", before=canvas)
-        canvas.configure(yscrollcommand=set_scroll)
+        scroll.pack(side="right", fill="y")
+        canvas.configure(yscrollcommand=scroll.set)
         canvas.pack(fill="both", expand=True)
         general = tk.Frame(canvas, bg="white", padx=6, pady=6)
         content = canvas.create_window(0, 0, window=general, anchor="nw")
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(content, width=e.width))
         general.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
-        if p["description"]:
-            label(general, p["description"], wraplength=242, justify="left", color=MUTED).pack(fill="x", pady=(3, 10))
-        for name, value in (("IPN", ipn), ("Kategori", p["category"]), ("Değer", p["resistance"])):
-            if value:
-                pair = tk.Frame(general, bg="white")
-                pair.pack(fill="x", pady=2)
-                label(pair, name, width=9, color=MUTED).pack(side="left", anchor="n")
-                label(pair, value, wraplength=156, justify="left", bold=True).pack(side="left")
-        ttk.Separator(general).pack(fill="x", pady=6)
         strip = tk.Frame(general, bg="white")
-        strip.pack(fill="x", pady=5)
+        strip.pack(fill="x", pady=(0, 8))
+        strip.columnconfigure((0, 1), weight=1, uniform="drawing")
         self.tiles = {}
-        assets = (("symbol", "Sembol"), ("footprint", "Footprint"), ("model_3d", "3B model"))
-        cards = []
-        for field, title in assets:
-            card_frame = tk.Frame(strip, bg="white")
-            cards.append(card_frame)
-            frame = tk.Frame(card_frame, bg="#eff5f6", height=144)
-            frame.pack(fill="x", padx=2)
+        assets = (("model_3d", "3B önizleme"), ("symbol", "Sembol"), ("footprint", "Footprint"))
+        self.model_tools = []
+        for index, (field, title) in enumerate(assets):
+            hero = field == "model_3d"
+            bg = "#edf1f5" if hero else "#fafbfd"
+            frame = tk.Frame(strip, bg=bg, height=222 if hero else 140,
+                             highlightbackground=LINE, highlightthickness=1)
+            frame.grid(row=0 if hero else 2, column=max(0, index-1), columnspan=2 if hero else 1,
+                       sticky="ew", padx=(0, 4) if index == 1 else (4, 0) if index == 2 else 0)
             frame.pack_propagate(False)
-            tile = label(frame, "…" if p[field] else "Atanmamış", color=MUTED, size=9)
-            tile.configure(anchor="center", wraplength=65)
+            head = tk.Frame(frame, bg=bg)
+            head.pack(fill="x", padx=7, pady=(5, 0))
+            label(head, title, size=9, bold=True).pack(side="left")
+            if hero:
+                for caption in ("Sığdır", "+", "−", "Büyüt"):
+                    button = tk.Button(head, text=caption, state="disabled", relief="flat", bd=0,
+                                       font=("Segoe UI", 9), bg="white", fg=INK, padx=4, pady=0)
+                    self.model_tools.append(button)
+                for button in reversed(self.model_tools):
+                    button.pack(side="right", padx=1)
+            tile = label(frame, "Hazırlanıyor…" if p[field] else "Atanmamış", color=MUTED, size=9)
+            tile.configure(anchor="center")
             tile.pack(fill="both", expand=True)
-            label(card_frame, title, size=9, color=MUTED).pack(pady=3)
             self.tiles[field] = tile
-        def arrange_previews(event):
-            columns = max(1, min(len(cards), event.width // 156))
-            for i, widget in enumerate(cards):
-                strip.columnconfigure(i, weight=int(i < columns), uniform="preview" if i < columns else "")
-                widget.grid(row=i // columns, column=i % columns, sticky="ew")
-        strip.bind("<Configure>", arrange_previews)
-        label(general, "Tedarikçiler", bold=True, size=12).pack(fill="x")
+            if hero:
+                hero_frame = frame
+        metadata = tk.Frame(strip, bg="white")
+        metadata.grid(row=1, column=0, columnspan=2, sticky="ew", pady=8)
+        metadata.columnconfigure((0, 1), weight=1, uniform="meta")
+        footprint_name = (p["footprint"] or "").split(":")[-1]
+        metadata_values = []
+        for col, (name, value) in enumerate((("IPN", ipn), ("Footprint", footprint_name or "—"))):
+            cell = tk.Frame(metadata, bg="white")
+            cell.grid(row=0, column=col, sticky="nsew", padx=4)
+            label(cell, name, color=MUTED, size=9).pack(anchor="w")
+            item = label(cell, value, size=9, bold=True, justify="left", wraplength=100)
+            item.pack(fill="x")
+            metadata_values.append(item)
+        def size_cards(event):
+            hero_frame.configure(height=max(165, min(285, round(event.width * .55))))
+            for item in metadata_values:
+                item.configure(wraplength=max(60, event.width // 2 - 20))
+        canvas.bind("<Configure>", size_cards, add="+")
+        for name, value in (("Açıklama", p["description"]), ("Kategori", p["category"]), ("Değer", p["resistance"])):
+            if value:
+                label(resources, name, size=9, color=MUTED).pack(fill="x")
+                label(resources, value, wraplength=240, justify="left").pack(fill="x", pady=(0, 5))
+        label(general, "Tedarikçiler", bold=True, size=11).pack(fill="x")
         for field, name in (("lcsc", "LCSC"), ("mouser", "Mouser"), ("digikey", "DigiKey")):
             row = tk.Frame(general, bg="white")
             row.pack(fill="x", pady=2)
@@ -291,8 +315,6 @@ class CatalogBrowser(tk.Frame):
                       command=lambda f=field: self.supplier(f, p)).pack(side="right")
             label(row, name, bold=True, width=7).pack(side="left")
             label(row, p[field] or "—", color=MUTED).pack(side="left")
-        ttk.Button(general, text="Alternatif parçalar", command=lambda: AlternativesDialog(
-            self.winfo_toplevel(), self.database, ipn)).pack(anchor="w", pady=6)
         for field, name in assets:
             row = tk.Frame(resources, bg="#f1f6f7", padx=6, pady=4)
             row.pack(fill="x", pady=(0, 5))
@@ -327,19 +349,29 @@ class CatalogBrowser(tk.Frame):
     def show_thumbnail(self, tile, png, field):
         artwork = PreviewImage(self.winfo_toplevel(), png)
         last_size = None
+        magnification = 1
         def fit(_event=None):
             nonlocal last_size
             size = tile.winfo_width(), tile.winfo_height()
             if size == last_size:
                 return
             last_size = size
-            scale = artwork.fit(size[0]-14, size[1]-14)
+            scale = artwork.fit(size[0]-14, size[1]-14) * magnification
             tile.image = artwork.scaled(scale)
             tile.configure(image=tile.image, text="")
         name = {"symbol": "Sembol", "footprint": "Footprint", "model_3d": "3B model"}[field]
         title = f"{self.title.cget('text')} · {name}"
-        def open_view(_event):
+        def open_view(_event=None):
             PreviewViewer(self.winfo_toplevel(), title, artwork)
+        def magnify(factor):
+            nonlocal magnification, last_size
+            magnification = max(.5, min(3, magnification * factor)) if factor else 1
+            last_size = None
+            fit()
+        if field == "model_3d":
+            for button, command in zip(self.model_tools, (lambda: magnify(0), lambda: magnify(1.25),
+                                                         lambda: magnify(.8), open_view)):
+                button.configure(state="normal", command=command)
         tile.configure(cursor="hand2", takefocus=True)
         tile.bind("<Double-1>", open_view)
         tile.bind("<Return>", open_view)

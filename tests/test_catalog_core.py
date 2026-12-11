@@ -7,10 +7,65 @@ from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
-from kicad_manager import catalog_assets, catalog_data, catalog_store
+from kicad_manager import catalog_assets, catalog_data, catalog_store, portable
 
 
 class TestCatalogCore(unittest.TestCase):
+    def test_manual_standard_references_survive_save_and_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "Catalog"
+            catalog_store.create_layout(folder)
+            db, _ = catalog_store.prepare_catalog(folder)
+            symbol = root / "stock/symbols/MCU.kicad_sym"
+            footprint = root / "stock/footprints/Package.pretty"
+            symbol.parent.mkdir(parents=True)
+            footprint.mkdir(parents=True)
+            symbol.write_text('(kicad_symbol_lib (symbol "Chip"))')
+            (footprint / "QFP.kicad_mod").write_text('(footprint "QFP")')
+            tables = {"sym": {"MCU": ("KiCad", symbol)}, "fp": {"Package": ("KiCad", footprint)}}
+            part = dict(id="A", category="Test", symbol="MCU:Chip", footprint="Package:QFP", model_3d="")
+            with mock.patch.object(catalog_assets, "kicad_share", return_value=root / "stock"), \
+                    mock.patch.object(catalog_assets, "global_tables", side_effect=lambda _, __, k, ___: tables[k]), \
+                    mock.patch.object(catalog_assets, "find_asset_library", side_effect=[symbol, footprint]), \
+                    closing(sqlite3.connect(db)) as c, c:
+                c.execute("INSERT INTO resistors(id,category,symbol,footprint,resistance,part_code) VALUES ('A','Test','MCU:Chip','Package:QFP','A','')")
+                self.assertFalse(catalog_assets.collect_catalog_assets(db, part, connection=c))
+                self.assertEqual((part["symbol"], part["footprint"]), ("MCU:Chip", "Package:QFP"))
+                self.assertEqual(c.execute("SELECT symbol,footprint FROM kpm_global_links WHERE id='A'").fetchone(),
+                                 ("MCU:Chip", "Package:QFP"))
+            with mock.patch.object(catalog_store, "find_asset_library", side_effect=AssertionError):
+                catalog_store.copy_linked_drawings(db)
+            with closing(sqlite3.connect(db)) as c:
+                self.assertEqual(c.execute("SELECT symbol,footprint FROM resistors WHERE id='A'").fetchone(),
+                                 ("MCU:Chip", "Package:QFP"))
+
+    def test_direct_database_registration_publishes_missing_asset_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "kicad_manager.library_tables.kicad_config_dir", return_value=Path(tmp)
+        ), mock.patch.object(portable, "HOME", Path(tmp)):
+            root = Path(tmp)
+            catalog = root / "Library"
+            catalog_store.create_layout(catalog)
+            db, dbl = catalog_store.prepare_catalog(catalog)
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.executemany("INSERT INTO catalog_libraries VALUES (?,?,?)", [
+                    ("ManagedSym", "symbols", "S.kicad_sym"),
+                    ("ManagedFp", "footprints", "F.pretty"),
+                ])
+            sym, fp = root / "sym-lib-table", root / "fp-lib-table"
+            fp.write_text('(fp_lib_table (lib (name "MyLib") (type "KiCad") (uri "old.pretty")))')
+            self.assertEqual(portable.direct_catalog_tables(db), {})
+            sym.write_text(f'(sym_lib_table (lib (name "Company") (type "Database") (uri "{dbl.as_posix()}")))', encoding="utf8")
+            self.assertIn("güncellendi", portable.refresh_portable(db))
+            self.assertIn((catalog / "symbols/S.kicad_sym").as_posix(), sym.read_text(encoding="utf8"))
+            self.assertIn((catalog / "footprints/F.pretty").as_posix(), fp.read_text(encoding="utf8"))
+            self.assertIn("old.pretty", fp.read_text(encoding="utf8"))
+            self.assertEqual(portable.direct_catalog_tables(db), {})
+            fp.write_text('(fp_lib_table (lib (name "ManagedFp") (type "KiCad") (uri "other.pretty")))')
+            with self.assertRaisesRegex(ValueError, "başka kaynağa"):
+                portable.direct_catalog_tables(db)
+
     def test_open_selected_catalog_and_remember_it(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(catalog_store, "HOME", Path(tmp)):
             registry = catalog_store.initialize_registry(Path(tmp))

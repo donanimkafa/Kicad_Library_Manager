@@ -81,10 +81,10 @@ class CategoryWindow:
         self.nav = {}
         self.nav_icons = {}
         self.catalog = CatalogBrowser(host, database, self.edit_part, self.add_part,
-                                      self.import_project, self.search_product)
+                                      self.import_project, self.search_product, lambda ipn: self.projects.usage(ipn))
         categories = ttk.Frame(host, padding=12)
         self.projects = ProjectsTab(host, database, dbl, registry, self.refresh, self.change_catalog)
-        self.suppliers = SupplierTab(host)
+        self.suppliers = SupplierTab(host, on_catalog=self.supplier_part)
         self.pages.update({"Katalog": self.catalog, "Projeler": self.projects, "Tedarikçi Arama": self.suppliers})
         if registry is not None:
             self.pages["Kütüphaneler"] = LibrariesTab(host, registry, self.activate_library)
@@ -184,13 +184,23 @@ class CategoryWindow:
         self.suppliers.query.insert(0, part[field] or part["mpn"] or part["resistance"])
         self.suppliers.search()
 
-    def add_part(self, category):
+    def supplier_part(self, field, product):
+        matches = [p for p in self.catalog.snap.parts.values()
+                   if (product.mpn and p["mpn"].casefold() == product.mpn.casefold())
+                   or (product.code and p[field] == product.code)]
+        if len(matches) == 1:
+            part = matches[0]
+            self.edit_part(part["category"], part["id"], supplier=(field, product))
+        else:
+            self.add_part(None, supplier=(field, product))
+
+    def add_part(self, category, supplier=None):
         categories = self.catalog.snap.cats
         if not categories:
             self.add()
             categories = self.catalog.snap.cats
         if category or len(categories) == 1:
-            self.edit_part(category or categories[0])
+            self.edit_part(category or categories[0], supplier=supplier)
         elif categories:
             dialog = tk.Toplevel(self.window)
             dialog.title("Parça ekle")
@@ -202,14 +212,14 @@ class CategoryWindow:
             def proceed(*_):
                 chosen = choice.get()
                 dialog.destroy()
-                self.edit_part(chosen)
+                self.edit_part(chosen, supplier=supplier)
             ttk.Button(dialog, text="Devam et", command=proceed).pack(anchor="e", padx=16, pady=12)
             dialog.bind("<Return>", proceed)
             dialog.bind("<Escape>", lambda _: dialog.destroy())
             dialog.grab_set()
             choice.focus_set()
 
-    def edit_part(self, category, ipn=None):
+    def edit_part(self, category, ipn=None, supplier=None):
         editor = tk.Toplevel(self.window)
         editor.transient(self.window)
         def close():
@@ -225,6 +235,8 @@ class CategoryWindow:
             view.table.selection_set(ipn)
             view.table.see(ipn)
             view.load_selection(None)
+        if supplier:
+            view.apply_product(*supplier)
         editor.protocol("WM_DELETE_WINDOW", close)
         editor.grab_set()
 
