@@ -45,6 +45,7 @@ from .sexpr import ch, edit, one, parse, sub, v
 
 def normalized_model(uri,db,env,notes,key,*,copy_models=False,model_writes=None):
     if not uri:return ''
+    if uri.startswith('kicad-embed://'):return uri
     name=Path(uri.replace('\\','/')).name
     path=expand(uri,env,db.parent);models=asset_root(db.parent)/'models'
     if local(path,models) and path.is_file():return liburi(key,path.resolve().relative_to(db.parent.resolve()).as_posix())

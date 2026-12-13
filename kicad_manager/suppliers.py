@@ -40,7 +40,7 @@ class ProductPhotoParser(HTMLParser):
 def download(url, limit, *, accept):
     if not url.startswith("https://"):
         raise SearchError("Görsel adresi desteklenmiyor.")
-    headers = {"User-Agent": "KiCadLibraryManager/2.8", "Accept": accept}
+    headers = {"User-Agent": "KiCadLibraryManager/2.9.0-beta.1", "Accept": accept}
     with urlopen(Request(url, headers=headers), timeout=12) as reply:
         if accept == "image/*" and reply.headers.get_content_type() == "text/html":
             raise SearchError("Tedarikçi görsel adresinde bir web sayfası döndürdü.")
@@ -68,7 +68,7 @@ def product_photo(product):
 
 
 def request_json(url, payload=None, *, headers=None, form=False):
-    headers = {"Accept": "application/json", "User-Agent": "KiCadLibraryManager/2.8", **(headers or {})}
+    headers = {"Accept": "application/json", "User-Agent": "KiCadLibraryManager/2.9.0-beta.1", **(headers or {})}
     data = None
     if payload is not None:
         if form:

@@ -1,6 +1,8 @@
 """KiCad Manager — github."""
 
 from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 import json
 import os
@@ -10,10 +12,11 @@ import sqlite3
 import subprocess
 import tempfile
 
-from .catalog_sync import BUNDLE, apply_bundle, catalog_digest, fingerprint, managed_files, read_bundle, write_bundle
+from .catalog_sync import BUNDLE, MANIFEST, apply_bundle, asset_hashes, catalog_digest, fingerprint, managed_files, read_bundle, write_bundle
+from .catalog_data import registry_snapshot
 from .portable import refresh_portable
 from .common import content_hash
-from .storage_layout import asset_root
+from .storage_layout import LAYOUT_MARKER, asset_root
 
 
 def github_repository_url(value):
@@ -26,10 +29,28 @@ def github_repository_url(value):
     return f"https://github.com/{match[1]}/{match[2]}.git"
 
 
-def probe_github_repository(url):
+def local_checkout(directory):
     git = shutil.which("git")
     if not git:
-        return "Git bulunamadı. Git for Windows kurulumu gerekiyor."
+        raise ValueError("Git bulunamadı.")
+    options = dict(capture_output=True, text=True, encoding="utf-8", check=True, timeout=5,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    root = subprocess.run([git, "-C", str(directory), "rev-parse", "--show-toplevel"], **options).stdout.strip()
+    origin = subprocess.run([git, "-C", root, "remote", "get-url", "origin"], **options).stdout.strip()
+    for prefix in ("git@github.com:", "ssh://git@github.com/"):
+        if origin.startswith(prefix):
+            origin = "https://github.com/" + origin[len(prefix):]
+            break
+    if not origin.startswith("https://github.com/"):
+        raise ValueError("GitHub origin adresi gerekli.")
+    return github_repository_url(origin), str(Path(root))
+
+
+def probe_github_repository(url):
+    git = shutil.which("git")
+    unchecked = "\nKatalog paketi: kontrol edilemedi."
+    if not git:
+        return "Depo erişimi: Git bulunamadı. Git for Windows kurulumu gerekiyor." + unchecked
     try:
         result = subprocess.run(
             [git, "ls-remote", "--symref", url, "HEAD"],
@@ -38,18 +59,35 @@ def probe_github_repository(url):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired:
-        return "GitHub bağlantısı zaman aşımına uğradı."
+        return "Depo erişimi: bağlantı zaman aşımına uğradı." + unchecked
     except OSError:
-        return "Git başlatılamadı."
+        return "Depo erişimi: Git başlatılamadı." + unchecked
     if result.returncode:
-        return "Depo okunamadı. Adresi, internet bağlantısını ve GitHub erişimini kontrol et."
+        return "Depo erişimi: depo okunamadı. Adresi, bağlantıyı ve GitHub erişimini kontrol et." + unchecked
     if not result.stdout:
-        return "Depoya erişildi. Varsayılan dal henüz yok."
-    return "Depoya erişildi. GitHub bağlantısı çalışıyor."
+        return "Depo erişimi: okunabiliyor.\nKatalog paketi: varsayılan dal yok."
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run([git, "clone", "--depth", "1", "--filter=blob:none", "--no-checkout", "--no-tags", url, folder], **git_options())
+            tree = subprocess.run([git, "-C", folder, "ls-tree", "-r", "HEAD", "--", BUNDLE, "parts.sqlite"], **git_options())
+            paths = {line.partition(b"\t")[2] for line in tree.stdout.splitlines() if line.startswith(b"100")}
+        required = {f"{BUNDLE}/{name}".encode() for name in ("parts.sqlite", MANIFEST, LAYOUT_MARKER, ".gitattributes")}
+        if required <= paths:
+            package = "Paket dosyaları mevcut."
+        elif any(p.startswith(BUNDLE.encode() + b"/") for p in paths):
+            package = "Paket dosyaları eksik."
+        elif b"parts.sqlite" in paths:
+            package = "Eski SQLite aktarımı mevcut."
+        else:
+            package = "Bulunamadı."
+    except (OSError, subprocess.SubprocessError):
+        package = "Kontrol tamamlanamadı."
+    return f"Depo erişimi: okunabiliyor.\nKatalog paketi: {package}"
 
 
 def write_github_state(state_file, state, url, remote_hash, local_digest):
-    state[url] = {"remote": remote_hash, "local": local_digest}
+    state[url] = {"remote": remote_hash, "local": local_digest,
+                  "synced_at": datetime.now().astimezone().isoformat(timespec="seconds")}
     temporary = state_file.with_suffix(".tmp")
     temporary.write_text(json.dumps(state, indent=2), encoding="utf-8")
     temporary.replace(state_file)
@@ -113,7 +151,7 @@ def publish_github_catalog(url, database):
                 remote_digest = fingerprint(read_bundle(remote))
                 same = remote_digest == staged_digest
                 if not same and remote_digest != previous:
-                    return "GitHub kataloğunda başka değişiklikler var. Üzerine yazılmadı."
+                    return difference_status(remembered, baseline, remote_digest) + " Sürümleri karşılaştır seçeneğini kullan."
             elif legacy.exists() or legacy.is_symlink():
                 phase = "Eski GitHub kataloğu doğrulanamadı"
                 if legacy.is_symlink() or not legacy.is_file():
@@ -145,7 +183,33 @@ def publish_github_catalog(url, database):
     return "GitHub kataloğu zaten güncel." if same else "Katalog ve kütüphane dosyaları GitHub'a gönderildi."
 
 
-def download_github_catalog(url, database):
+def github_account():
+    gh = shutil.which("gh")
+    if not gh:
+        return "GitHub CLI kurulu değil.", ""
+    try:
+        result = subprocess.run(
+            [gh, "api", "--hostname", "github.com", "user"], capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=15,
+            env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode:
+            detail = result.stderr.casefold()
+            if "gh auth login" in detail or "http 401" in detail:
+                return "Etkin GitHub CLI oturumu yok. Hesabına giriş yap.", ""
+            return "GitHub hesabı doğrulanamadı. Bağlantını kontrol edip yenile.", ""
+        user = json.loads(result.stdout)
+        login = user["login"]
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", login):
+            raise ValueError("login")
+        name = user.get("name")
+        return f"Bağlı hesap · @{login}" + (f" ({name})" if name else ""), f"https://github.com/{login}"
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        return "GitHub hesabı doğrulanamadı. Tekrar dene.", ""
+
+
+def download_github_catalog(url, database, confirm):
     git = shutil.which("git")
     if not git:
         return "Git bulunamadı. Git for Windows kurulumu gerekiyor."
@@ -161,7 +225,7 @@ def download_github_catalog(url, database):
             remote = worktree / BUNDLE
             if not remote.exists() and not remote.is_symlink():
                 if (worktree / "parts.sqlite").is_file():
-                    return "Depoda eski SQLite aktarımı var. Kaynak bilgisayardan V2.8 ile kataloğu yeniden gönder."
+                    return "Depoda eski SQLite aktarımı var. Kaynak bilgisayardan güncel sürümle kataloğu yeniden gönder."
                 return "GitHub deposunda katalog paketi bulunamadı."
             phase = "GitHub'daki katalog doğrulanamadı"
             incoming = read_bundle(remote)
@@ -171,13 +235,23 @@ def download_github_catalog(url, database):
             same = local_digest == remote_digest
             clean = isinstance(remembered, dict) and remembered.get("local") == local_digest
             if not same and clean and remembered.get("remote") == remote_digest:
+                write_github_state(state_file, state, url, remote_digest, local_digest)
                 return "GitHub kataloğunda yeni değişiklik yok."
             if not same:
                 with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
                     empty = not connection.execute("SELECT EXISTS(SELECT 1 FROM resistors) OR EXISTS(SELECT 1 FROM categories)").fetchone()[0]
                 empty = empty and not any(managed_files(asset_root(database.parent)))
                 if not empty and not clean:
-                    return "Yerel katalog farklı ve eşitleme tabanı doğrulanamadı. Yerel katalog korundu."
+                    return difference_status(remembered, local_digest, remote_digest) + " Yerel katalog korundu. Sürümleri karşılaştır seçeneğini kullan."
+                current = asset_hashes(asset_root(database.parent))
+                received = asset_hashes(asset_root(incoming.parent))
+                changes = ["Katalog dosyası · " + database.name]
+                for name in sorted(current.keys() | received.keys()):
+                    if current.get(name) != received.get(name):
+                        action = "Eklenecek" if name not in current else "Silinecek" if name not in received else "Güncellenecek"
+                        changes.append(f"{action} · {name}")
+                if not confirm(url, database, changes):
+                    return "İndirme iptal edildi. Yerel katalog korundu."
                 phase = "Yerel katalog değiştirilemedi. KiCad açıksa kapatıp tekrar dene"
                 local_digest = apply_bundle(incoming, database, local_digest, work)
             phase = "Katalog güncel ancak eşitleme bilgisi kaydedilemedi"
@@ -190,6 +264,65 @@ def download_github_catalog(url, database):
         return "Yerel katalog zaten güncel."
     linked = refresh_portable(database, normalize=False)
     return "Katalog ve kütüphane dosyaları GitHub'dan güncellendi." + (linked or " • KiCad için Bu PC’ye global bağla komutunu kullan.")
+
+
+def difference_status(remembered, local, remote):
+    if not isinstance(remembered, dict) or not all(remembered.get(k) for k in ("local", "remote")):
+        return "Kataloglar farklı. Ortak eşitleme kaydı yok."
+    local_changed = remembered["local"] != local
+    remote_changed = remembered["remote"] != remote
+    if local_changed and remote_changed:
+        return "Son eşitlemeden beri hem yerel katalog hem GitHub değişti."
+    if local_changed:
+        return "Son eşitlemeden beri yalnızca yerel katalog değişti."
+    if remote_changed:
+        return "Son eşitlemeden beri yalnızca GitHub değişti."
+    return "Son eşitlemeden beri iki sürüm de güncel."
+
+
+@dataclass
+class Comparison:
+    summary: str
+    lines: list
+
+
+def compare_catalogs(url, database, destination):
+    if destination.resolve().is_relative_to(database.parent.resolve()):
+        raise ValueError("Karşılaştırma kopyası için aktif katalog dışında bir klasör seç.")
+    with tempfile.TemporaryDirectory() as temp:
+        worktree = Path(temp) / "repository"
+        subprocess.run(["git", "clone", "--depth", "1", "--no-tags", url, str(worktree)], **git_options())
+        remote = worktree / BUNDLE
+        incoming = read_bundle(remote)
+        local_hash, remote_hash = fingerprint(database), fingerprint(incoming)
+        remembered = load_github_state(database.parent / "github-publish.local.json").get(url)
+        summary = "Kataloglar aynı." if local_hash == remote_hash else difference_status(remembered, local_hash, remote_hash)
+        left, right = registry_snapshot(database), registry_snapshot(incoming)
+        lines = []
+        for label, a, b in (("Parça", left.parts, right.parts), ("Kategori", dict.fromkeys(left.cats), dict.fromkeys(right.cats)),
+                            ("Kütüphane", left.libs, right.libs), ("Kaynak", left.src, right.src),
+                            ("Dosya", asset_hashes(asset_root(database.parent)), asset_hashes(remote))):
+            for key in sorted(a.keys() | b.keys()):
+                if key not in a:
+                    lines.append(f"Yalnız GitHub · {label} · {key}")
+                elif key not in b:
+                    lines.append(f"Yalnız yerel · {label} · {key}")
+                elif a[key] != b[key]:
+                    lines.append(f"Farklı · {label} · {key}")
+                    if label == "Parça":
+                        for field in sorted(a[key].keys() | b[key].keys()):
+                            if a[key].get(field) != b[key].get(field):
+                                lines.append(f"    {field} · Yerel: {a[key].get(field)} · GitHub: {b[key].get(field)}")
+        if fingerprint(database) != local_hash:
+            raise ValueError("Yerel katalog karşılaştırma sırasında değişti. Tekrar dene.")
+        copy = Path(tempfile.mkdtemp(prefix="github-katalog-", dir=destination))
+        try:
+            shutil.copytree(remote, copy, dirs_exist_ok=True)
+        except OSError:
+            shutil.rmtree(copy)
+            raise
+    return Comparison(f"{summary}\nDepo: {url}\nYerel: {database}\nGitHub kopyası: {copy}",
+                      lines or ["Parça, kategori, kütüphane, kaynak ve dosya içeriklerinde fark bulunmadı."])
 
 
 def github_checkout(command, repository, directory):

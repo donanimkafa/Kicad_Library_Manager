@@ -88,7 +88,7 @@ def sexpr_children(source):
     """Return the direct child expressions of a KiCad S-expression."""
     depth = 0
     start = None
-    for token in re.finditer(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+', source):
+    for token in tok.finditer(source):
         value = token.group()
         if value == "(":
             if depth == 1:

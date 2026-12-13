@@ -1,10 +1,10 @@
-# KiCad Library & Project Manager 2.8 Beta
+# KiCad Library & Project Manager 2.9.0 Beta 1
 
 KiCad projelerindeki parçaları yerel bir katalogda toplayın, tedarikçi kodlarını bulun ve sembol, footprint ve 3B model bağlantılarını inceleyin.
 
 ## Kurulum ve ilk açılış
 
-1. Windows’ta ZIP’in tamamını bir klasöre çıkarın. `KiCad_Manager.pyw` ve `kicad_manager` klasörü yan yana olmalı.
+1. [GitHub sürümlerinden](https://github.com/donanimkafa/Kicad_Library_Manager/releases) uygulama ZIP’ini indirin ve Windows’ta bir klasöre çıkarın. `KiCad_Manager.pyw` ve `kicad_manager` klasörü yan yana olmalı.
 2. **KiCad_Manager.pyw** dosyasını açıp mevcut kataloğunuzu veya yeni bir çalışma klasörünü seçin.
 3. Kataloğu KiCad içinde kullanmak için KiCad’i kapatıp **Kütüphaneler → KiCad bağlantıları → Bu PC’ye global bağla** seçeneğini çalıştırın.
 
@@ -95,4 +95,11 @@ Aşağıdaki modüller `kicad_manager/` klasöründedir. Testleri depo kökünde
 
 ## GitHub katalog eşitleme
 
-`kicad_catalog/` klasörü SQLite veritabanını, yönetilen çizimleri ve 3B modelleri birlikte taşır. Mevcut depodaki eski SQLite aktarımını yükseltmek için kaynak bilgisayardan V2.8 ile **Kataloğu gönder** komutunu çalıştır. İndirmeden önce KiCad’i kapat. Yeni bilgisayarda ilk indirmeden sonra **Bu PC’ye global bağla** komutunu kullan. Kataloğun doğrudan bağlandığı harici global kütüphaneler her bilgisayarda aynı KiCad adıyla erişilebilir olmalıdır.
+`kicad_catalog/` klasörü SQLite veritabanını, yönetilen sembolleri, footprintleri ve 3B modelleri birlikte taşır. Eşitleme için Git gerekir. Hesap profili, giriş ve arayüzden depo oluşturma veya klonlama işlemleri için GitHub CLI (`gh`) kurulu olmalıdır.
+
+1. **GitHub** sayfasında depo adresini girip **Adresi kaydet** düğmesine basın. **GitHub hesabına bağlan** ile giriş yaptıktan sonra kullanıcı adınızı görebilir ve **Profili aç** ile hesabı kontrol edebilirsiniz.
+2. **Depo ve paketi kontrol et** ile deponun okunabildiğini ve katalog paketinin gerekli dosyaları içerdiğini kontrol edin. Sayfa ayrıca bu katalog ve depo için son başarılı eşitleme zamanını gösterir.
+3. Kaynak bilgisayarda **Kataloğu gönder** ile ilk paketi yayımlayın veya eski SQLite aktarımını yükseltin. Alıcı bilgisayarda KiCad’i kapatıp **Güncellemeleri al** düğmesine basın. Aktif katalog, kaynak depo ve değişecek dosyaları inceleyip **Güncellemeyi uygula** veya **Vazgeç** seçeneğini kullanın.
+4. İki tarafta değişiklik varsa **Sürümleri karşılaştır** ile aktif katalog dışında bir klasör seçin. Uygulama GitHub sürümünü burada yeni bir klasöre kopyalar. Parça alanları ve kütüphane dosyalarındaki farkları inceleyebilirsiniz. Bu işlem yerel kataloğa yazmaz.
+
+Yeni bilgisayarda ilk indirmeden sonra **Bu PC’ye global bağla** komutunu kullanın. Harici global kütüphaneler her bilgisayarda aynı KiCad adıyla erişilebilir olmalıdır. Git ile ayrıca çalışmak için **Yerel klon (isteğe bağlı)** bölümünü kullanabilirsiniz. Klonlama tamamlanıp ayarlar kaydedilemezse **Adresi kaydet** ile tekrar deneyin.

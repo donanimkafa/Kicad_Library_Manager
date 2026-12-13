@@ -28,7 +28,7 @@ from .transfer_ui import ReviewDialog, TransferDialog
 from .widgets import action_menu, bar, button, gridview, noteview
 
 
-GUIDE="""KiCad Library & Project Manager   /   V2.8 Beta
+GUIDE="""KiCad Library & Project Manager   /   V2.9.0 Beta 1
 
 1. Kütüphaneler sekmesinden hedef kataloğu seçin. Projeler ve Eşleştirme sekmesindeki veritabanı yolunu kontrol edin. Stable ve V2 ile aynı kataloğa eş zamanlı yazmayın.
 

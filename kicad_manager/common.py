@@ -160,12 +160,19 @@ def apply_files(changes, backup, *, commit=None):
             done.append(path)
         if commit:
             commit()
-    except Exception:
+    except Exception as error:
+        conflicts = []
         for path in reversed(done):
+            if (content_hash(path) if path.exists() else None) != expected[path]:
+                conflicts.append(str(path))
+                continue
             if saved[path] is None:
                 path.unlink(missing_ok=True)
             else:
                 file_atomic(path, saved[path])
+        if conflicts:
+            raise ValueError("Geri alma sırasında değişen dosyalar korundu • " +
+                             ", ".join(conflicts) + " • Yedek: " + str(backup)) from error
         raise
     return len(changed)
 

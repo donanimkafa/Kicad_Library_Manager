@@ -49,7 +49,7 @@ def launch():
         if p.is_dir() and ((p/'kataloglar.local.json').exists() or (p/'parts.sqlite').exists()) and start(p):
             win.mainloop();return
     except (OSError,ValueError,KeyError):pass
-    win.title('KiCad Library & Project Manager  •  V2.8 Beta');win.geometry('730x340')
+    win.title('KiCad Library & Project Manager  •  V2.9.0 Beta 1');win.geometry('730x340')
     f=ttk.Frame(win,padding=25);f.pack(fill='both',expand=True)
     ttk.Label(f,text='Hangi katalogla çalışalım?',font=('Segoe UI',17,'bold'),foreground='#15455b').pack(anchor='w')
     ttk.Label(f,text='Ana çalışma klasörünü veya mevcut katalog klasörünü seçin. Program KiCad_Kutuphane klasörünü kullanır.',wraplength=640).pack(anchor='w',pady=10)

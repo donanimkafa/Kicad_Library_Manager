@@ -10,11 +10,11 @@ import sqlite3
 from .catalog_paths import catalog_key, portable_env, rootvar, varref
 from .catalog_store import snapshot_db
 from .common import HOME, apply_files, content_hash, kid, local, need, stamp
-from .geometry import modelpaths, symbol_ranges
+from .geometry import symbol_ranges
 from .kicad_assets import find_asset_library
 from .library_tables import expand, global_tables
 from .portable import normalize_catalog
-from .sexpr import parse
+from .sexpr import ch, one, parse, v
 from .storage_layout import LAYOUT_MARKER, asset_files, asset_root
 
 
@@ -69,7 +69,14 @@ def validate_catalog(database):
     symbol_cache, checked_models = {}, set()
     prefix = varref(rootvar(catalog_key(database))) + "/"
 
-    def check_model(uri):
+    embedded_by_footprint = {}
+
+    def check_model(uri, footprint):
+        if uri and uri.startswith("kicad-embed://"):
+            name = uri.removeprefix("kicad-embed://")
+            need(name and name in embedded_by_footprint.get(footprint, ()),
+                 f"Footprint içinde gömülü model bulunamadı • {footprint} • {uri}")
+            return
         if not uri or uri in checked_models:
             return
         path = expand(uri, env, database.parent)
@@ -91,7 +98,6 @@ def validate_catalog(database):
             libraries[alias] = (kind, path)
         checked = set()
         for ipn, symbol, footprint, model in connection.execute("SELECT id, symbol, footprint, model_3d FROM resistors"):
-            check_model(model)
             for reference, kind, short in ((symbol, "symbols", "sym"), (footprint, "footprints", "fp")):
                 if not reference or (kind, reference) in checked:
                     continue
@@ -115,9 +121,15 @@ def validate_catalog(database):
                 else:
                     file = path / (name + ".kicad_mod") if path else None
                     need(file and file.is_file() and local(file, path), f"{ipn} • Footprint eksik • {reference}")
-                    for uri, _ in modelpaths(parse(file.read_text(encoding="utf-8-sig")), database.parent, env):
-                        check_model(uri)
+                    node = parse(file.read_text(encoding="utf-8-sig"))
+                    embedded_by_footprint[reference] = {
+                        v(entry, "name") for entry in ch(one(node, "embedded_files"), "file")
+                        if v(entry, "data")
+                    }
+                    for entry in ch(node, "model"):
+                        check_model(entry[1], reference)
                 checked.add((kind, reference))
+            check_model(model, footprint)
 
 
 def write_bundle(database, target, backup):

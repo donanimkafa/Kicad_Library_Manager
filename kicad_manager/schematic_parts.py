@@ -1,6 +1,7 @@
 """KiCad Manager — schematic parts."""
 
 from pathlib import Path
+import json
 import re
 import subprocess
 import tempfile
@@ -59,18 +60,27 @@ def catalog_part_keys(connection):
     keys = set()
     for row in connection.execute(
         "SELECT r.id, r.resistance, COALESCE(s.symbol, r.symbol), COALESCE(s.footprint, r.footprint), "
-        "r.mpn, r.lcsc, r.mouser, r.digikey FROM resistors r LEFT JOIN catalog_part_sources s ON s.id = r.id"
+        "r.mpn, r.lcsc, r.mouser, r.digikey, r.technical_data FROM resistors r LEFT JOIN catalog_part_sources s ON s.id = r.id"
     ):
         keys.add(("id", row[0].casefold()))
-        keys.update(schematic_part_keys(dict(zip(
+        part = dict(zip(
             ("resistance", "symbol", "footprint", "mpn", "lcsc", "mouser", "digikey"), row[1:]
-        ))))
+        ))
+        try:
+            technical = json.loads(row[-1] or "{}")
+        except ValueError:
+            technical = {}
+        if isinstance(technical, dict):
+            part.update({key: technical.get(key) for key in TECH})
+        keys.update(schematic_part_keys(part))
     return keys
 
 
 def schematic_part_keys(part):
     ids = {(field, part[field].strip().casefold()) for field in ("mpn", "lcsc", "mouser", "digikey") if part[field].strip()}
-    return ids or {("geometry", *(part[key].casefold() for key in ("resistance", "symbol", "footprint")))}
+    fields = ("resistance", "symbol", "footprint", *TECH)
+    return ids or {("geometry", *(str(part[key]).strip().casefold() if part.get(key) is not None else ""
+                                 for key in fields))}
 
 
 def import_status(part, keys):

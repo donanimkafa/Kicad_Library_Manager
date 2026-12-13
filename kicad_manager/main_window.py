@@ -66,7 +66,7 @@ class CategoryWindow:
         workspace.pack(fill="x", padx=10, pady=(5, 20))
         if not registry:
             workspace.configure(state="disabled", disabledforeground="white")
-        label(rail, "KiCad Manager  ·  v2.8", size=9, color="#acc0ce").pack(side="bottom", padx=15, pady=15)
+        label(rail, "KiCad Manager  ·  v2.9.0 Beta 1", size=9, color="#acc0ce").pack(side="bottom", padx=15, pady=15)
         main = tk.Frame(self.body, bg=PAPER, padx=14, pady=12)
         main.pack(side="left", fill="both", expand=True)
         self.crumb = label(main, size=10, color=MUTED)
@@ -88,9 +88,9 @@ class CategoryWindow:
         self.pages.update({"Katalog": self.catalog, "Projeler": self.projects, "Tedarikçi Arama": self.suppliers})
         if registry is not None:
             self.pages["Kütüphaneler"] = LibrariesTab(host, registry, self.activate_library)
-            window.title(f"KiCad Library & Project Manager  2.8 Beta · {active}")
+            window.title(f"KiCad Library & Project Manager  2.9.0 Beta 1 · {active}")
         self.pages["Kategoriler"] = categories
-        self.pages["GitHub"] = GitHubTab(host, database.parent / "github.local.json", self.refresh)
+        self.pages["GitHub"] = GitHubTab(host, database.parent / "github.local.json", self.refresh, active)
         self.pages["API Ayarları"] = ApiSettingsTab(host)
         for name in self.pages:
             row = tk.Frame(rail, bg=NAVY)
@@ -160,6 +160,10 @@ class CategoryWindow:
                 c.create_oval(x-2, y-2, x+2, y+2, outline=stroke, width=1.5)
 
     def navigate(self, name):
+        github = self.pages["GitHub"]
+        if name != "GitHub" and github.worker is not None:
+            self.window.bell()
+            return
         for key, page in self.pages.items():
             if key != name:
                 page.pack_forget()
