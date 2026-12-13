@@ -1,105 +1,64 @@
 # KiCad Library & Project Manager 2.9.0 Beta 1
 
-KiCad projelerindeki parçaları yerel bir katalogda toplayın, tedarikçi kodlarını bulun ve sembol, footprint ve 3B model bağlantılarını inceleyin.
+KiCad Library & Project Manager, farklı projelerde kullandığınız elektronik parçaları ortak bir katalogda toplamanızı sağlayan bir Windows masaüstü uygulamasıdır. Örneğin daha önce kullandığınız bir konnektörü üretici parça numarasıyla bulabilir, sembolünü ve footprint’ini inceleyebilir, sonraki şemanızda aynı katalog kaydını kullanabilirsiniz.
 
-## Kurulum ve ilk açılış
+## Program nasıl çalışır?
 
-1. [GitHub sürümlerinden](https://github.com/donanimkafa/Kicad_Library_Manager/releases) uygulama ZIP’ini indirin ve Windows’ta bir klasöre çıkarın. `KiCad_Manager.pyw` ve `kicad_manager` klasörü yan yana olmalı.
-2. **KiCad_Manager.pyw** dosyasını açıp mevcut kataloğunuzu veya yeni bir çalışma klasörünü seçin.
-3. Kataloğu KiCad içinde kullanmak için KiCad’i kapatıp **Kütüphaneler → KiCad bağlantıları → Bu PC’ye global bağla** seçeneğini çalıştırın.
+Her parça **aktif katalogda** bir kayıt olarak saklanır. **IPN** parçanın katalog içindeki benzersiz kodudur. **MPN** üreticinin verdiği parça numarasıdır. Aynı kayıtta değer, üretici, tedarikçi kodları ve KiCad kaynaklarına bağlantılar bulunabilir. **Sembol** şemadaki gösterimi, **footprint** kart üzerindeki pad ve yerleşim geometrisini, **3B model** ise parçanın mekanik görünümünü sağlar.
 
-Uygulama Tk destekli Python 3.10 veya üzeriyle çalışır. KiCad işlemleri için KiCad 10, veritabanı kütüphanesi için 64 bit SQLite3 ODBC Driver gerekir. Sembol ve footprint önizlemelerinin oluşturulması için Inkscape’in `inkscape.com` dosyası PATH üzerinde veya standart Windows kurulum klasöründe bulunmalıdır.
+Tipik iş akışı şöyledir: **kataloğu açın → parçayı ekleyin veya projeden aktarın → kaynaklarını kontrol edin → kataloğu KiCad’e bağlayın**. Kayıtlar yerel diskte tutulur. GitHub eşitlemesi, kataloğu başka bilgisayarlara taşımak istediğinizde kullanabileceğiniz ek bir adımdır.
 
-## Parça kataloğu
+## 1. Kurulum ve ilk açılış
 
-Açılışta aktif kütüphanedeki tüm parçalar listelenir. IPN, MPN, değer veya tedarikçi koduyla arayın. Kategori, üretici ve kaynak durumuna göre filtreleyebilirsiniz. **Kaynak eksik**, sembol, footprint veya 3B model alanlarından en az biri boş olan kayıtları gösterir.
+1. Windows’ta Tk desteği olan Python 3.10 veya üzerini kurun. Proje tarama ve KiCad işlemleri için KiCad 10 gerekir.
+2. [2.9.0 Beta 1 sürüm sayfasından](https://github.com/donanimkafa/Kicad_Library_Manager/releases/tag/v2.9.0-beta.1) uygulama ZIP’ini indirip tamamını bir klasöre çıkarın. `KiCad_Manager.pyw` ile `kicad_manager/` aynı klasörde bulunmalıdır.
+3. **KiCad_Manager.pyw** dosyasını açın. **Klasör seç** ile mevcut katalog klasörünüzü veya yeni katalog için kullanacağınız bir çalışma klasörünü seçin. **Kataloğu aç** düğmesine basın. Boş klasör seçtiyseniz yeni katalog oluşturmayı onaylayın.
+4. **Katalog** ekranında aktif kütüphanenin parçaları listelenir. Birden fazla katalog kullanıyorsanız **Kütüphaneler** ekranında hedefi seçip **Aktif et** düğmesine basın. Parça ekleme ve proje aktarımı bu kataloğa yapılır.
 
-Bir satır seçtiğinizde sağda parça bilgileri, çizim önizlemeleri ve tedarikçi kodları açılır. **Kaynaklar** sekmesi kayıtlı referansları gösterir. **Parçayı düzenle** seçili kaydı açar. **Parça ekle** yeni bir taslak başlatır. **İçe aktar** ile bir KiCad projesi seçip tarayabilirsiniz.
+Normal açılışta program son çalışma alanını hatırlar. Çalışma klasörü içinde ana katalog `KiCad_Kutuphane/` altında tutulur. Buradaki `parts.sqlite` parça kayıtlarını, `symbols/`, `footprints/` ve `models/` yönetilen çizim ve modelleri içerir. Ek kataloglar `catalogs/` altında kendi dosyalarıyla saklanır. Önceki klasör düzeninden geçişte program mevcut kataloğu merkez klasöre kopyalar; sonraki düzenlemeler merkezdeki kopyaya yazılır.
 
-### Çizimleri inceleme
+## 2. Kataloğa parça ekleme
 
-Sağ paneldeki sembol, footprint ve 3B model önizlemeleri kartın boyutuna sığar. Footprint önizlemesinde referans ve değer yazıları gizlenir. Böylece küçük parçaların padleri daha belirgin görünür, çok pinli parçaların dış hatları da görünümde kalır.
+### Elinizde parça bilgileri varsa
 
-| Büyük görünümde işlem | Kontrol |
-|---|---|
-| Önizlemeyi aç / kapat | Önizlemeye çift tıklayın / **Esc** |
-| İmlecin bulunduğu noktaya yakınlaş veya uzaklaş | **Ctrl + fare tekerleği** |
-| Ortadan yakınlaş veya uzaklaş | **+** veya **−** |
-| Görüntüyü kaydır | Sürükleyin veya kaydırma çubuklarını kullanın. Tekerlek dikey, **Shift + tekerlek** yatay kaydırır. |
-| Çizimin tamamına dön | **Sığdır** |
+**Katalog → Parça ekle** ile formu açın ve hedef kategoriyi seçin. İlk kategorinizi **Kategoriler → Kategori ekle** ile oluşturabilirsiniz. Parçanın değerini ve sembolünü girin. Sembol referansı `Kütüphane:Sembol` biçimindedir; örneğin `Device:R`. Footprint giriyorsanız aynı biçimi kullanın. Varsa MPN, üretici, teknik özellikler ve tedarikçi kodlarını ekleyip **Kaydet** düğmesine basın. Yeni kayda bir IPN atanır.
 
-## Tedarikçi arama
+**Tedarikçiden bilgi almak için** formdaki LCSC, Mouser veya DigiKey alanının yanındaki **Ara** düğmesini kullanın. Sonucu seçip **Ürün bilgilerini forma aktar** dediğinizde ürünün kodu ve MPN’si forma gelir; üretici, açıklama ve veri sayfası gibi boş alanlar mevcut ürün bilgileriyle doldurulur. **Footprint öner** ürünün kılıfına göre kurulu KiCad kütüphanelerinde aday arar. Önerinin pad dizilimini ve ölçülerini kontrol edip formu kaydedin.
 
-Parça formunda **LCSC**, **Mouser** veya **DigiKey** alanının yanındaki **Ara** düğmesine basın. Arama öncelikle MPN’yi, ardından tedarikçi kodunu veya parça değerini kullanır. **Ürün bilgilerini forma aktar** seçilen tedarikçi kodunu ve MPN’yi yazar. Üründe bulunan üretici, açıklama ve veri sayfası boş alanlara aktarılır. Değer boşsa MPN kullanılır. Kurulu KiCad kütüphanesinde tek bir uyumlu sembol bulunursa sembol, varsayılan footprint ve varsa 3B model forma eklenir. Çizimleri kontrol edip **Kaydet** düğmesine basın.
+Ürünü henüz seçmediyseniz doğrudan **Tedarikçi Arama** ekranında MPN, kod veya açıklamayla arayın. **Tümü** üç kaynağı birlikte arar. **Parça formuna aktar** eşleşen kaydı açar veya yeni kayıt için form hazırlar. LCSC araması anahtar gerektirmez. Mouser ve DigiKey için **API Ayarları** ekranını kullanın. Kaydedilen bilgiler Windows hesabınıza bağlı olarak şifrelenir. Boş alanlarda `MOUSER_API_KEY`, `DIGIKEY_CLIENT_ID` ve `DIGIKEY_CLIENT_SECRET` ortam değişkenleri kullanılır. Ürün fotoğraflarını görüntülemek için uygulamanın Python ortamına Pillow kurabilirsiniz (`python -m pip install Pillow`).
 
-Bağımsız **Tedarikçi Arama** ekranında **Parça formuna aktar** ile eşleşen katalog kaydını açabilir veya yeni kayıt oluşturabilirsiniz. Yeni tedarikçi kaydında IPN üretimi MPN’yi temel alır. Var olan parçanın IPN’si korunur.
+### Elinizde bir KiCad projesi varsa
 
-Ürün fotoğrafları için uygulamayı çalıştıran Python ortamında `python -m pip install Pillow` komutunu çalıştırın.
+1. **Projeler → Proje tara** ile `.kicad_pro` dosyasını seçin. Ana şema otomatik belirlenemezse projenin ana `.kicad_sch` dosyasını gösterin. Tarama sonuçlarında kullanılan parçalar ve aktif katalogdaki eşleşme adayları görünür.
+2. Bir satıra çift tıklayarak adayın ticari bilgilerini ve çizimlerini karşılaştırın. Örneğin iki direnç aynı değer ve footprint’e sahip olsa bile toleransları farklı olabilir. Sembol veya footprint farklı bir adla kaydedilmişse **Tarama işlemleri → Geometriyle tara** ile çizim üzerinden aday arayın.
+3. Tek parça için satıra sağ tıklayıp **Veritabanına aktar** seçeneğini kullanın. Toplu aktarımda satırları işaretleyip **İşaretlenenleri aktar** düğmesine basın. Kategori ve footprint filtreleri birlikte çalışır. Aktarıma yalnızca o anda görünen işaretli satırlar girer.
+4. Hedef kategoriyi seçin veya yeni bir ad yazın. Gerekirse **Bilgileri düzenle** ile eksikleri tamamlayın. **Aktarımı incele** ekranında hangi IPN, sembol ve footprint’in yeniden kullanılacağını, hangilerinin oluşturulacağını kontrol edin. Kırık bağlantı onarımlarını ve çizim varyantlarını satır bazında onaylayıp **Aktar / eşleştir** ile işlemi tamamlayın. Atlanan parçaların gerekçeleri sonuçta gösterilir.
 
-Arama sonucunda bir ürün seçip **Footprint öner** düğmesine basın. Uygulama ürünün kılıf bilgisinden veya açıklamasından kurulu KiCad footprint kütüphanesinde aday arar. Önizlemede pad dizilimini ve ölçüleri kontrol edin. Parça formundan arama açtıysanız **Kodu ve footprint’i forma aktar** seçiminizi forma yazar. **Kaydet** ile onaylayın. Bağımsız arama sekmesinde seçilen footprint adını kopyalayabilirsiniz.
+**Çizimler nereden gelir?** Aktarımda kurulu bir KiCad kütüphanesine doğrudan bağlanan parçalar, o kütüphaneyi kullanmaya devam eder. Böyle bir katalog başka bilgisayarda açıldığında aynı kütüphanenin aynı takma adla erişilebilir olması gerekir. Dosyaları katalogla birlikte paylaşmak istiyorsanız aktarım sırasında **Seçilen global dosyaları merkeze bir kez al** seçeneğini kullanın. Uyumlu mevcut dosyalar sonraki aktarımlarda yeniden kullanılır.
 
-**Tedarikçi Arama** sekmesinde bir MPN, tedarikçi kodu veya açıklama girin. **Tümü** üç kaynağı birlikte arar. Açılır listeden tek bir kaynak da seçebilirsiniz. Sonuçlarda tedarikçi kodu, MPN, açıklama ve servisin bildirdiği stok görünür. Bir satır seçerek tedarikçi kodunu kopyalayabilirsiniz.
+**Kaynak projeyi katalogla çalışır hale getirmek için** eşleşmeleri onayladıktan sonra projeyi kaydedip KiCad’i kapatın ve **Proje kopyası oluştur** düğmesine basın. Kataloğa aktarım parça kayıtlarını günceller; bu ayrı adım, onaylanan parçaları katalog IPN’lerine bağlayan bir **proje kopyası** üretir. Kopyadaki HTML raporunu ve önce/sonra ERC–DRC sonuçlarını inceleyin. Yalnızca PCB’si bulunan bir projeden footprint kurtarmak için **Yerel onarım** seçeneğini kullanın.
 
-Ana menüde GitHub’ın altındaki **API Ayarları** sayfasında Mouser Search API anahtarını ve DigiKey Client ID ile Client Secret değerlerini girip **Ayarları kaydet** düğmesine basın. Bilgiler Windows hesabınıza bağlı olarak şifrelenir ve tüm kataloglarda geçerlidir. Bir alanı boş bırakıp kaydederek o değeri silebilirsiniz. Boş alanlar için `MOUSER_API_KEY`, `DIGIKEY_CLIENT_ID` ve `DIGIKEY_CLIENT_SECRET` ortam değişkenleri kullanılır. LCSC araması anahtar gerektirmez.
+## 3. Kaydı kontrol etme ve KiCad’de kullanma
 
-## Ana kütüphane klasörü
+**Katalog** ekranında IPN, MPN, değer veya tedarikçi koduyla arayın. Bir parçayı seçtiğinizde sağ panelde bilgileri ve önizlemeleri görünür. **Kaynaklar** sekmesi kayıtlı referansları gösterir. **Kaynak eksik** filtresi sembol, footprint veya 3B model alanlarından en az biri boş olan kayıtları bulur. Dolu bir referansın gösterdiği dosyanın erişilebilirliğini denetlemek için **Kütüphaneler → Kütüphane araçları → Kütüphane kontrolü** yolunu kullanın.
 
-Program seçilen çalışma klasöründe `KiCad_Kutuphane` klasörünü oluşturur. Açılırken mevcut katalog için bir kopya alır. Yeni eklemeler ve aktarımlar merkezdeki kopyaya yazılır.
+Önizlemeyi büyütmek için çift tıklayın. **Ctrl + fare tekerleği** imlecin bulunduğu noktaya yakınlaştırır; sürükleyerek görüntüyü kaydırabilirsiniz. **Sığdır** çizimin tamamını gösterir, **Esc** büyük görünümü kapatır. Sembol ve footprint önizlemeleri için Inkscape’in `inkscape.com` dosyası PATH üzerinde veya standart Windows kurulum klasöründe bulunmalıdır.
 
-| Konum | İçerik |
-|---|---|
-| `KiCad_Kutuphane/symbols/` | Ana kataloğun şema sembolleri (`.kicad_sym`) |
-| `KiCad_Kutuphane/footprints/` | Ana kataloğun footprint kütüphaneleri (`.pretty`) |
-| `KiCad_Kutuphane/models/` | Ana kataloğun 3D model dosyaları |
-| `KiCad_Kutuphane/parts.sqlite` | Ana kataloğun parça kayıtları |
-| `KiCad_Kutuphane/catalogs/` | Ek kataloglar. Her biri kendi sembol, footprint ve model klasörüne sahip. |
+Kataloğu şemada kullanmak istediğinizde bilgisayara **64 bit SQLite3 ODBC Driver** kurun. KiCad kapalıyken **Kütüphaneler** ekranında ilgili kataloğu seçip **KiCad bağlantıları → Bu PC’ye global bağla** komutunu çalıştırın. KiCad’i yeniden açın ve sembol seçicide parçayı IPN’siyle arayın. Mevcut bir projenin kendi kütüphane tabloları eski konumları gösteriyorsa aynı menüdeki **KiCad projesine bağla** komutuyla o projeyi güncelleyin.
 
-KiCad’i kapatıp **Kütüphaneler → KiCad bağlantıları → Bu PC’ye global bağla** komutunu çalıştır. KiCad açıldığında katalog ve kaynak dosyalar merkezden okunur. Her ek kataloğu seçerek ayrı bağlayabilirsin. Mevcut proje tablolarındaki eski yolları **KiCad projesine bağla** komutuyla güncelle. Eksik kaynak dosyalar **Kütüphane kontrolü** ekranında görünür.
+## 4. Kataloğu başka bilgisayara taşıma
 
-## Projeden parça aktarımı
+**Tek seferlik taşıma** için **Kütüphaneler → Kütüphane araçları → Taşınabilir ZIP oluştur** komutunu kullanın. Bu paket başlatıcıyı, uygulama modüllerini ve katalog dosyalarını birlikte içerir. Alıcı bilgisayarda ZIP’i çıkarıp uygulamayı açın. Kataloğu KiCad’de kullanacaksanız o bilgisayarda da global bağlantıyı kurun.
 
-**Projeler** sayfasında tek parça için satıra sağ tıklayıp **Veritabanına aktar** seçeneğini kullanın. Toplu aktarım için kutuları işaretleyip **İşaretlenenleri aktar** düğmesine basın. Başlıktaki kutu, görünür satırları işaretler veya işaretlerini kaldırır.
+**Düzenli paylaşım** için **GitHub** ekranını kullanın. Eşitleme, seçtiğiniz depodaki `kicad_catalog/` paketini yerel katalogla karşılaştırır. Pakette SQLite veritabanı ile yönetilen semboller, footprintler ve 3B modeller bulunur.
 
-Açılan pencerede bir kategori seç veya yeni ad yaz. **Aktarımı incele** her parça için IPN, sembol, footprint ve 3D kararını gösterir. **Bilgileri düzenle** seçeneğiyle önce MPN, üretici ve diğer alanları düzenleyebilirsin. Toplu aktarımda tüm işaretli gruplar seçilen kategoriye gider. Atlanan satırların gerekçesi sonuçta gösterilir.
+1. Git’i kurun. **GitHub** ekranında depo adresini girip **Adresi kaydet** düğmesine basın. Hesap profilini görmek, oturum açmak veya arayüzden depo oluşturup klonlamak için GitHub CLI (`gh`) gerekir. Yerel klon oluşturmak katalog eşitlemesi için isteğe bağlıdır.
+2. **Depo ve paketi kontrol et** ile depo erişimini ve paket dosyalarının durumunu görün. İlk paketi oluşturmak için kataloğun bulunduğu bilgisayarda **Kataloğu gönder** komutunu kullanın.
+3. Alıcı bilgisayarda hedef kataloğu açın, KiCad’i kapatın ve **Güncellemeleri al** düğmesine basın. Bir güncelleme varsa kaynak depoyu, yerel katalog yolunu ve etkilenecek dosyaları kontrol edip **Güncellemeyi uygula** seçeneğini kullanın.
+4. İki tarafta da değişiklik varsa **Sürümleri karşılaştır** ile aktif katalog dışında bir klasör seçin. GitHub sürümü burada ayrı bir kopyaya indirilir; yerel kayıtlarla dosya ve parça alanı farklarını inceleyebilirsiniz. Son başarılı eşitleme zamanı GitHub ekranında görünür.
 
-Proje listesindeki **Kategori** ve **Footprint** filtreleri birlikte kullanılabilir. Sağ tık menüsünden satırın kategorisine veya footprintine göre de filtreleyebilirsin. Toplu aktarım görünen işaretleri kapsar.
+Herkese açık bir GitHub **projesinden parça almak** için kategori içindeki parça editöründe **Parça içe aktar → GitHub’dan proje al** yolunu kullanın. Bu işlem seçtiğiniz şemadan parçaları içe aktarır. Bir kataloğu iki bilgisayar arasında güncel tutmak için yukarıdaki katalog eşitleme adımlarını izleyin.
 
-## Dosya ve parça tekrarını önleme
+## Geliştiriciler için
 
-- Uyumlu mevcut IPN, sembol ve footprint bağlantıları yeniden kullanılır. Çizimleri farklı adla kayıtlı yönetilen kaynaklar da karşılaştırılır. Globalde başka adla kayıtlı çizimler için **Tarama işlemleri → Geometriyle tara** komutunu kullanabilirsin.
-- Standart veya özel global bir dosya doğrudan bağlanabilir. Diğer bilgisayarlarda bu kaynağın da aynı KiCad takma adıyla bağlı olması gerekir. **Seçilen global dosyaları merkeze bir kez al** seçeneği, paylaşım için gereken kopyayı oluşturur ve sonraki aktarımlarda aynı çizimi yeniden kullanır.
-- Kırık DB bağlantılarını onarmak ve farklı çizim veya 3D yerleşimini ayrı bir footprint olarak kaydetmek için inceleme ekranında ilgili satırı işaretle. Ticari kimlik veya mevcut IPN’nin sağlam çizimleri çelişiyorsa satırda gerekçe görünür.
-- Kaynak proje değişiklikleri **Proje kopyası oluştur** adımıyla ayrı bir kopyaya uygulanır. Şema yoksa footprint kurtarma için **Yerel onarım** kullanılabilir.
-- Bu akışa **Projeler** sayfasından veya kategorideki **Parça içe aktar → KiCad projesinden parça al** seçeneğinden girilir. GitHub projesinde de aynı eşleştirme kurallarını kullanmak için projeyi yerele alıp tarat.
-- Aktarım yedeği SQLite veritabanını ve güncellenen dosyaların eski sürümlerini içerir. Yalnız mevcut IPN’lerle eşleştirme yapılırsa katalog yedeği oluşmaz.
-
-## Kaynak kod
-
-Aşağıdaki modüller `kicad_manager/` klasöründedir. Testleri depo kökünden `python -B -m unittest discover` komutuyla çalıştırabilirsiniz.
-
-| Bölüm | İlgili dosyalar |
-|---|---|
-| Başlangıç, katalog ekranı ve parça editörü | `app.py`, `main_window.py`, `catalog_browser.py`, `part_list.py`, `catalog_ui.py` |
-| Tedarikçi araması, ürün kartı ve API ayarları | `suppliers.py`, `supplier_ui.py`, `product_detail.py`, `api_settings.py` |
-| Kılıfa göre footprint önerileri | `package_matching.py` |
-| Katalog, IPN ve kaynak dosyalar | `catalog_store.py`, `catalog_data.py`, `catalog_assets.py`, `catalog_import.py` |
-| Aktarım penceresi ve isteğe bağlı düzenleme | `transfer_ui.py` |
-| Şema ve PCB tarama | `project_files.py`, `projects_ui.py` |
-| Parça eşleştirme ve geometri | `matching.py`, `geometry.py`, `global_index.py`, `compare_ui.py` |
-| Yerel onarım ve proje kopyası | `project_repair.py`, `project_migration.py`, `native.py` |
-| Global KiCad kurulumu ve taşınabilir ZIP | `library_tables.py`, `catalog_paths.py`, `portable.py`, `libraries_ui.py` |
-| Önizleme üretimi ve büyük görüntüleyici | `previews.py`, `preview_viewer.py`, `kicad_assets.py` |
-| GitHub | `github.py`, `catalog_sync.py`, `github_files.py`, `github_ui.py` |
-
-**Kütüphaneler → Kütüphane araçları → Taşınabilir ZIP oluştur** seçeneği, başlatıcıyı ve modülleri katalog dosyalarıyla birlikte paketler.
-
-## GitHub katalog eşitleme
-
-`kicad_catalog/` klasörü SQLite veritabanını, yönetilen sembolleri, footprintleri ve 3B modelleri birlikte taşır. Eşitleme için Git gerekir. Hesap profili, giriş ve arayüzden depo oluşturma veya klonlama işlemleri için GitHub CLI (`gh`) kurulu olmalıdır.
-
-1. **GitHub** sayfasında depo adresini girip **Adresi kaydet** düğmesine basın. **GitHub hesabına bağlan** ile giriş yaptıktan sonra kullanıcı adınızı görebilir ve **Profili aç** ile hesabı kontrol edebilirsiniz.
-2. **Depo ve paketi kontrol et** ile deponun okunabildiğini ve katalog paketinin gerekli dosyaları içerdiğini kontrol edin. Sayfa ayrıca bu katalog ve depo için son başarılı eşitleme zamanını gösterir.
-3. Kaynak bilgisayarda **Kataloğu gönder** ile ilk paketi yayımlayın veya eski SQLite aktarımını yükseltin. Alıcı bilgisayarda KiCad’i kapatıp **Güncellemeleri al** düğmesine basın. Aktif katalog, kaynak depo ve değişecek dosyaları inceleyip **Güncellemeyi uygula** veya **Vazgeç** seçeneğini kullanın.
-4. İki tarafta değişiklik varsa **Sürümleri karşılaştır** ile aktif katalog dışında bir klasör seçin. Uygulama GitHub sürümünü burada yeni bir klasöre kopyalar. Parça alanları ve kütüphane dosyalarındaki farkları inceleyebilirsiniz. Bu işlem yerel kataloğa yazmaz.
-
-Yeni bilgisayarda ilk indirmeden sonra **Bu PC’ye global bağla** komutunu kullanın. Harici global kütüphaneler her bilgisayarda aynı KiCad adıyla erişilebilir olmalıdır. Git ile ayrıca çalışmak için **Yerel klon (isteğe bağlı)** bölümünü kullanabilirsiniz. Klonlama tamamlanıp ayarlar kaydedilemezse **Adresi kaydet** ile tekrar deneyin.
+[KiCad_Manager.pyw](KiCad_Manager.pyw) uygulamayı başlatır. [kicad_manager/](kicad_manager/) altında katalog hazırlama ve kayıt işlemleri, proje tarama ve onarma, tedarikçi sorguları ve GitHub eşitlemesi bulunur. [Testleri](tests/) depo kökünden `python -B -m unittest discover` komutuyla çalıştırabilirsiniz.
