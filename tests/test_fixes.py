@@ -2,7 +2,6 @@
 
 import os
 import sqlite3
-import subprocess
 import tempfile
 import tkinter as tk
 import unittest
@@ -13,91 +12,14 @@ from unittest import mock
 from kicad_manager import (
     catalog_assets,
     catalog_data,
-    catalog_import,
     catalog_paths,
     catalog_store,
     catalog_ui,
     common,
     geometry,
-    github,
     libraries_ui,
-    matching,
-    schematic_parts,
 )
 
-
-SAMPLE_SCHEMATIC = """(kicad_sch
-  (version 20250114)
-  (generator "eeschema")
-  (generator_version "9.0")
-  (uuid "11111111-1111-1111-1111-111111111111")
-  (paper "A4")
-  (lib_symbols
-    (symbol "Local:R_Sym"
-      (pin_numbers (hide yes))
-      (pin_names (offset 0))
-      (in_bom yes)
-      (on_board yes)
-      (property "Reference" "R" (at 2.032 0 90) (effects (font (size 1.27 1.27))))
-      (property "Value" "R" (at 0 0 90) (effects (font (size 1.27 1.27))))
-      (property "Footprint" "" (at -1.778 0 90) (effects (font (size 1.27 1.27)) (hide yes)))
-      (property "Datasheet" "~" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
-      (symbol "R_Sym_0_1"
-        (rectangle (start -1.016 -2.54) (end 1.016 2.54) (stroke (width 0.254) (type default)) (fill (type none)))
-      )
-      (symbol "R_Sym_1_1"
-        (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1") (effects (font (size 1.27 1.27))))
-        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2") (effects (font (size 1.27 1.27))))
-      )
-    )
-  )
-  (symbol
-    (lib_id "Local:R_Sym")
-    (at 100 100 0)
-    (unit 1)
-    (in_bom yes)
-    (on_board yes)
-    (uuid "22222222-2222-2222-2222-222222222222")
-    (property "Reference" "R1" (at 102 100 0) (effects (font (size 1.27 1.27))))
-    (property "Value" "10k" (at 98 100 0) (effects (font (size 1.27 1.27))))
-    (property "Footprint" "LocalFP:R_0603" (at 100 100 0) (effects (font (size 1.27 1.27)) (hide yes)))
-    (property "Datasheet" "https://example.com/r1" (at 100 100 0) (effects (font (size 1.27 1.27)) (hide yes)))
-    (property "Manufacturer" "Yageo" (at 100 100 0) (effects (font (size 1.27 1.27)) (hide yes)))
-    (property "MPN" "RC0603FR-0710KL" (at 100 100 0) (effects (font (size 1.27 1.27)) (hide yes)))
-    (property "Power" "0.1" (at 100 100 0) (effects (font (size 1.27 1.27)) (hide yes)))
-    (instances
-      (project "demo"
-        (path "/11111111-1111-1111-1111-111111111111"
-          (reference "R1")
-          (unit 1)
-        )
-      )
-    )
-  )
-  (symbol
-    (lib_id "Local:R_Sym")
-    (at 120 100 0)
-    (unit 1)
-    (in_bom yes)
-    (on_board yes)
-    (uuid "33333333-3333-3333-3333-333333333333")
-    (property "Reference" "R2" (at 122 100 0) (effects (font (size 1.27 1.27))))
-    (property "Value" "4.7k" (at 118 100 0) (effects (font (size 1.27 1.27))))
-    (property "Footprint" "LocalFP:R_0603" (at 120 100 0) (effects (font (size 1.27 1.27)) (hide yes)))
-    (property "Datasheet" "https://example.com/r2" (at 120 100 0) (effects (font (size 1.27 1.27)) (hide yes)))
-    (property "Manufacturer" "Vishay" (at 120 100 0) (effects (font (size 1.27 1.27)) (hide yes)))
-    (property "MPN" "CRCW06034K70FKEA" (at 120 100 0) (effects (font (size 1.27 1.27)) (hide yes)))
-    (instances
-      (project "demo"
-        (path "/11111111-1111-1111-1111-111111111111"
-          (reference "R2")
-          (unit 1)
-        )
-      )
-    )
-  )
-)
-"""
 
 SAMPLE_FP_MOD = """(footprint "R_0603"
   (layer "F.Cu")
@@ -108,35 +30,6 @@ SAMPLE_FP_MOD = """(footprint "R_0603"
   (pad "1" smd roundrect (at -0.825 0) (size 0.8 0.95) (layers "F.Cu" "F.Paste" "F.Mask"))
   (pad "2" smd roundrect (at 0.825 0) (size 0.8 0.95) (layers "F.Cu" "F.Paste" "F.Mask"))
 )
-"""
-
-
-SAMPLE_KICAD_XML = """<?xml version="1.0" encoding="UTF-8"?>
-<export version="E">
-  <components>
-    <comp ref="R1">
-      <value>10k</value>
-      <footprint>LocalFP:R_0603</footprint>
-      <datasheet>https://example.com/r1</datasheet>
-      <fields>
-        <field name="Manufacturer">Yageo</field>
-        <field name="MPN">RC0603FR-0710KL</field>
-        <field name="Power">0.1</field>
-      </fields>
-      <libsource lib="Local" part="R_Sym" description="Resistor"/>
-    </comp>
-    <comp ref="R2">
-      <value>4.7k</value>
-      <footprint>LocalFP:R_0603</footprint>
-      <datasheet>https://example.com/r2</datasheet>
-      <fields>
-        <field name="Manufacturer">Vishay</field>
-        <field name="MPN">CRCW06034K70FKEA</field>
-      </fields>
-      <libsource lib="Local" part="R_Sym" description="Resistor"/>
-    </comp>
-  </components>
-</export>
 """
 
 
@@ -264,77 +157,6 @@ class TestMakerAndCatalogUI(unittest.TestCase):
                 win.destroy()
 
 
-class TestUnifiedSchematicImport(unittest.TestCase):
-    def test_import_schematic_selection_deduplicates_and_skips_history(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cat_dir = root / "KiCad_Kutuphane"
-            catalog_store.create_layout(cat_dir)
-            db, dbl = catalog_store.prepare_catalog(cat_dir)
-
-            proj_dir = root / "demo_proj"
-            fp_lib = proj_dir / "LocalFP.pretty"
-            fp_lib.mkdir(parents=True)
-            (fp_lib / "R_0603.kicad_mod").write_text(SAMPLE_FP_MOD, encoding="utf-8")
-            sch = proj_dir / "demo.kicad_sch"
-            sch.write_text(SAMPLE_SCHEMATIC, encoding="utf-8")
-
-            cfg_dir = root / "kicad_cfg" / "10.0"
-            cfg_dir.mkdir(parents=True)
-            (cfg_dir / "sym-lib-table").write_text("(sym_lib_table (version 7))\n", encoding="utf-8")
-            (cfg_dir / "fp-lib-table").write_text("(fp_lib_table (version 7))\n", encoding="utf-8")
-
-            def fake_kicad_xml(cmd, **_kwargs):
-                out_path = Path(cmd[cmd.index("--output") + 1])
-                out_path.write_text(SAMPLE_KICAD_XML, encoding="utf-8")
-                return subprocess.CompletedProcess(cmd, 0, b"", b"")
-
-            def fake_sym_upgrade(cmd):
-                dst = Path(cmd[cmd.index("-o") + 1])
-                src = Path(cmd[cmd.index("-o") + 2])
-                dst.write_bytes(src.read_bytes())
-
-            fake_home = root / "home"
-            with (
-                mock.patch.dict(os.environ, {"KICAD_CONFIG_HOME": str(root / "kicad_cfg")}, clear=False),
-                mock.patch.object(common, "HOME", fake_home),
-                mock.patch.object(catalog_import, "HOME", fake_home),
-                mock.patch.object(catalog_paths, "HOME", fake_home),
-                mock.patch.object(geometry, "HOME", fake_home),
-                mock.patch.object(schematic_parts.subprocess, "run", side_effect=fake_kicad_xml),
-                mock.patch.object(catalog_import, "run", side_effect=fake_sym_upgrade),
-                mock.patch.object(matching, "history", side_effect=AssertionError("history() should not be called")),
-            ):
-                items = schematic_parts.read_schematic_parts(sch, "Resistors")
-                self.assertEqual(len(items), 2)
-                self.assertEqual({p["maker"] for p, _ in items}, {"Yageo", "Vishay"})
-                self.assertEqual(next(p["power"] for p, _ in items if p["mpn"] == "RC0603FR-0710KL"), "0.1")
-
-                added, skipped, missing, alerts = catalog_import.import_schematic_selection(
-                    db, dbl, "Resistors", sch, items
-                )
-                self.assertEqual(added, 2, alerts)
-                self.assertEqual(skipped, 0)
-                self.assertEqual(missing, set())
-
-                snap = catalog_data.registry_snapshot(db)
-                self.assertEqual(len(snap.parts), 2)
-                makers = {part["maker"] for part in snap.parts.values()}
-                self.assertEqual(makers, {"Yageo", "Vishay"})
-
-                # Both parts share the exact same footprint & symbol geometry, so only 1 file of each should be stored.
-                fp_files = list((cat_dir / "footprints").rglob("*.kicad_mod"))
-                sym_files = list((cat_dir / "symbols").rglob("*.kicad_sym"))
-                self.assertEqual(len(fp_files), 1)
-                self.assertEqual(len(sym_files), 1)
-
-                # Importing the same parts again should reuse/skip without creating duplicates.
-                added2, skipped2, _, _ = catalog_import.import_schematic_selection(
-                    db, dbl, "Resistors", sch, items
-                )
-                self.assertEqual(added2, 0)
-                self.assertEqual(skipped2, 2)
-                self.assertEqual(len(catalog_data.registry_snapshot(db).parts), 2)
 
 
 class TestRobustnessAndPerformance(unittest.TestCase):
@@ -375,11 +197,6 @@ class TestRobustnessAndPerformance(unittest.TestCase):
                 tab.open_storage()
         self.assertEqual(len(statuses), 1)
 
-    def test_github_error_formatting_preserves_details(self):
-        err = subprocess.CalledProcessError(128, ["git", "push"], stderr=b"fatal: Authentication failed\n")
-        msg = github._format_github_error("Gönderilemedi", err)
-        self.assertIn("Gönderilemedi:", msg)
-        self.assertIn("Authentication failed", msg)
 
 
 if __name__ == "__main__":

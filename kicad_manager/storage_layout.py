@@ -1,6 +1,7 @@
 """Managed files in new and legacy KiCad catalog layouts."""
 
 import shutil
+from pathlib import Path
 
 from .common import local, need
 
@@ -8,6 +9,33 @@ from .common import local, need
 CENTRAL_DIR = "KiCad_Kutuphane"
 LAYOUT_MARKER = ".kpm_central"
 ASSET_FOLDERS = ("symbols", "footprints", "models")
+DEFAULT_WORKSPACE = Path.home() / "Desktop" / "KiCad_Calisma_Alani"
+WORKSPACE_MARKER = ".kpm_workspace"
+
+
+def workspace_model(reference, owner, root):
+    value = reference.replace("\\", "/")
+    for prefix in ("${KPM_LIBRARY_ROOT}/", "${KIPRJMOD}/"):
+        if value.startswith(prefix):
+            return root / value[len(prefix):]
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    return next((folder / path for folder in (owner.parent, root, root / "models")
+                 if (folder / path).is_file()), owner.parent / path)
+
+
+def create_workspace(root):
+    """Create empty library shelves without opening a catalog or registering KiCad paths."""
+    root = Path(root).resolve()
+    for name in ("catalogs", *ASSET_FOLDERS):
+        folder = root / name
+        need(folder.resolve() == folder, f"Çalışma alanı klasörü başka bir konuma bağlı • {folder}")
+        folder.mkdir(parents=True, exist_ok=True)
+    marker = root / WORKSPACE_MARKER
+    if not marker.exists():
+        marker.touch(exist_ok=False)
+    return root
 
 
 def asset_root(catalog_dir):

@@ -1,1 +1,1 @@
-"""KiCad Library & Project Manager."""
+"""KiCad Library Manager."""

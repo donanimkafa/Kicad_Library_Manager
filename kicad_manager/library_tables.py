@@ -5,15 +5,8 @@ import json
 import os
 import re
 
-from .common import kicad_config_dir, kid, need, put, q, read
-from .sexpr import ch, one, parse, sexpr_children, tok, v
-
-
-def append_table(p,kind,nick,uri):
-    tag=kind+'_lib_table'; s=read(p) if p.exists() else '('+tag+'\n (version 7)\n)\n'
-    t=parse(s); need(t[0]==tag,'Geçersiz tablo '+str(p))
-    line='\n (lib (name '+q(nick)+') (type "KiCad") (uri '+q(uri)+') (options "") (descr "Project Repair"))\n'
-    put(p,s[:t.end-1]+line+s[t.end-1:])
+from .common import kicad_config_dir, kid, read
+from .sexpr import ch, one, parse, sexpr_children, v
 
 
 def expand(s,env,base):
@@ -36,7 +29,7 @@ def env_for(root,bin):
     return e,cfg
 
 
-def tables(root,bin,kind,notes,global_only=False):
+def global_tables(root,bin,kind,notes):
     env,cfg=env_for(root,bin); name=kind+'-lib-table'; libs={}; seen=set()
     def load(p):
         if p in seen or not p.is_file(): return
@@ -51,36 +44,10 @@ def tables(root,bin,kind,notes,global_only=False):
                 else: libs[k]=(typ,path)
         except Exception as exc: notes.append(str(p)+' • '+str(exc))
     load(cfg/name)
-    if not global_only:load(root/name)
     return libs
 
 
-def status(libs,id,kind,cache):
-    nick,sep,name=id.partition(':')
-    if not sep or nick not in libs: return 'Bağ yok'
-    typ,p=libs[nick]
-    if typ!='KiCad': return 'Belirsiz • '+typ
-    if kind=='fp':
-        if not p.is_dir(): return 'Yol eksik'
-        return 'Bulundu' if (p/(name+'.kicad_mod')).is_file() else 'Kayıt yok'
-    if not p.is_file(): return 'Yol eksik'
-    if p not in cache:
-        try:
-            depth=0; prev=False; names=set()
-            for m in tok.finditer(read(p)):
-                t=m[0]
-                if t.isspace() or t.startswith(';'): continue
-                if prev: names.add(json.loads(t) if t.startswith('"') else t)
-                prev=depth==2 and t=='symbol'
-                if t=='(': depth+=1
-                elif t==')': depth-=1
-            cache[p]=names
-        except (OSError,ValueError): cache[p]=None
-    if cache[p] is None: return 'Okunamadı'
-    return 'Bulundu' if name in cache[p] else 'Kayıt yok'
-
-
-def project_library_table(path, root_name, entries):
+def library_table(path, root_name, entries):
     source = path.read_text(encoding="utf-8-sig") if path.exists() else f"({root_name}\n)\n"
     if not re.match(rf"\s*\({root_name}\b", source) or not source.rstrip().endswith(")"):
         raise ValueError(f"KiCad kütüphane tablosu okunamadı: {path.name}")
@@ -110,7 +77,3 @@ def project_library_table(path, root_name, entries):
     if not additions:
         return source
     return source.rstrip()[:-1].rstrip() + "\n" + "\n".join(additions) + "\n)\n"
-
-
-def global_tables(root,bin,kind,notes):
-    return tables(root,bin,kind,notes,global_only=True)

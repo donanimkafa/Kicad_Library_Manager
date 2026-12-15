@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import tempfile
 
@@ -83,17 +82,6 @@ def run(args):
 def local(p,root): return p.resolve().is_relative_to(root.resolve())
 
 
-def copy_project(src,dest,notes,exclude=()):
-    def ignore(base,names):
-        skip=[]
-        for n in names:
-            p=Path(base)/n
-            if p.resolve() in exclude or n in ('kataloglar.local.json','github.local.json','github-publish.local.json'):skip.append(n)
-            elif n in ('.git','.svn','__pycache__','fp-info-cache') or n.endswith(('.lck','.kicad_prl','-backups')) or n.startswith(('~','_autosave-')): skip.append(n)
-            elif p.is_symlink() or getattr(p.lstat(),'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                skip.append(n); notes.append('Bağlantı atlandı • '+str(p))
-        return skip
-    shutil.copytree(src,dest,ignore=ignore,copy_function=shutil.copyfile,dirs_exist_ok=True)
 
 
 def file_atomic(path, content):

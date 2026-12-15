@@ -1,17 +1,18 @@
 """KiCad Manager — catalog store."""
 
 from contextlib import closing
+from copy import deepcopy
 from pathlib import Path
 import json
 import re
 import shutil
 import sqlite3
+from uuid import uuid4
 import tempfile
 
-from .storage_layout import ASSET_FOLDERS, CENTRAL_DIR, LAYOUT_MARKER, asset_root, copy_assets
+from .storage_layout import ASSET_FOLDERS, CENTRAL_DIR, LAYOUT_MARKER, WORKSPACE_MARKER, asset_root, copy_assets
 from .catalog_assets import (
     collect_category_symbol,
-    collect_catalog_assets,
     flatten_catalog_assets,
     populate_category_footprints,
     populate_category_symbols,
@@ -25,9 +26,8 @@ from .catalog_data import (
     ipn_token,
     remember_part_sources,
 )
-from .common import HOME, apply_files, file_atomic, kid, need, put, stamp
+from .common import HOME, file_atomic, kid, need, put
 from .kicad_assets import find_asset_library
-from .library_tables import project_library_table
 
 
 def prepare_catalog(root, seed=None, connection_folder=None):
@@ -119,21 +119,63 @@ def prepare_catalog(root, seed=None, connection_folder=None):
 
 class LibraryRegistry:
     def __init__(self, base):
-        self.base = base if base.name.casefold() == CENTRAL_DIR.casefold() or (base / LAYOUT_MARKER).is_file() else base / CENTRAL_DIR
+        self.workspace = (base / WORKSPACE_MARKER).is_file()
+        self.base = base if self.workspace or base.name.casefold() == CENTRAL_DIR.casefold() or (base / LAYOUT_MARKER).is_file() else base / CENTRAL_DIR
         self.path = self.base / "kataloglar.local.json"
+        self.backup = self.base / ".kpm-registry-backup.json"
+        self.recovered = False
         if self.path.exists():
             self.state = json.loads(self.path.read_text(encoding="utf-8"))
         else:
-            self.state = {"active": "default", "libraries": {
-                "default": {"name": "Mevcut katalog", "archived": False},
-            }}
+            entries = {}
+            saved = json.loads(self.backup.read_text("utf8")) if self.backup.is_file() else {}
+            shelf = self.base / "catalogs"
+            candidates = ["default"]
+            if shelf.is_dir() and shelf.resolve() == self.base.resolve() / "catalogs":
+                candidates.extend(sorted(d.name for d in shelf.iterdir() if re.fullmatch("[a-f0-9]{32}", d.name)))
+            for key in candidates:
+                db = self.folder(key) / "parts.sqlite"
+                if not db.is_file() or db.resolve() != self.base.resolve() / db.relative_to(self.base):
+                    continue
+                with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='resistors'").fetchone():
+                        continue
+                label = "Mevcut katalog" if key == "default" else f"Katalog {key}"
+                entries[key] = saved.get("libraries", {}).get(key, {"name": label, "archived": False})
+            self.recovered = bool(entries)
+            if not entries:
+                entries["default"] = {"name": "Mevcut katalog", "archived": False}
+            active = saved.get("active")
+            if active not in entries or entries[active]["archived"]:
+                active = next((k for k, item in entries.items() if not item["archived"]), None)
+            self.state = {"active": active, "libraries": entries}
+        self._loaded = deepcopy(self.state)
 
     def folder(self, key):
         if key == "default":
-            return self.base
+            return self.base / "catalogs" / key if self.workspace else self.base
         if not re.fullmatch(r"[a-f0-9]{32}", key):
             raise ValueError("Katalog kimliği geçersiz.")
         return self.base / "catalogs" / key
+
+    @property
+    def native_root(self):
+        return self.base if self.workspace else self.base / "libraries"
+
+    def remembered_native(self):
+        preference = self.base / ".kpm-active-library"
+        if not preference.is_file():
+            return None
+        parts = preference.read_text(encoding="utf8").split("/")
+        if len(parts) != 2 or Path(parts[1]).name != parts[1]:
+            return None
+        folder, name = parts
+        path = self.native_root / folder / name
+        if folder == "symbols" and path.suffix.lower() == ".kicad_sym" and path.is_file():
+            return path
+        if folder == "footprints" and path.suffix.lower() == ".pretty" and path.is_dir():
+            return path
+        return None
 
     def connection_folder(self, key):
         return self.folder(key)
@@ -145,8 +187,64 @@ class LibraryRegistry:
         create_layout(folder)
         return prepare_catalog(folder)
 
+    def create(self, name):
+        name = name.strip()
+        entries = self.state["libraries"]
+        need(name and all(item["name"].casefold() != name.casefold() for item in entries.values()),
+             "Geçerli ve benzersiz bir katalog adı girin.")
+        first = not entries
+        key = "default" if first else uuid4().hex
+        folder = self.folder(key)
+        folder.mkdir(parents=True, exist_ok=False)
+        previous_active = self.state["active"]
+        try:
+            db, dbl = self.open(key, creating=True)
+            entries[key] = {"name": name, "archived": False}
+            if first:
+                self.state["active"] = key
+            self.save()
+        except Exception:
+            self.state["active"] = previous_active
+            entries.pop(key, None)
+            shutil.rmtree(folder)
+            raise
+        return key, db, dbl
+
     def save(self):
-        file_atomic(self.path, json.dumps(self.state, ensure_ascii=False, indent=2).encode("utf8"))
+        self.base.mkdir(parents=True, exist_ok=True)
+        # SQLite supplies a cross-process lock that is released even if a writer exits.
+        with closing(sqlite3.connect(self.base / ".kpm-registry.lock")) as lock, lock:
+            lock.execute("BEGIN IMMEDIATE")
+            current = json.loads(self.path.read_text("utf8")) if self.path.exists() else deepcopy(self._loaded)
+            entries = current["libraries"]
+            before, after = self._loaded["libraries"], self.state["libraries"]
+            for key in before.keys() | after.keys():
+                if before.get(key) == after.get(key):
+                    continue
+                need(entries.get(key) in (before.get(key), after.get(key)),
+                     "Katalog başka bir oturumda değişti. Çalışma alanını yeniden açın.")
+                if key in after:
+                    entries[key] = after[key]
+                else:
+                    entries.pop(key, None)
+            active = self.state["active"]
+            if active != self._loaded["active"]:
+                need(current["active"] in (self._loaded["active"], active),
+                     "Aktif katalog başka bir oturumda değişti. Çalışma alanını yeniden açın.")
+                current["active"] = active
+            names = {entry["name"].casefold() for entry in entries.values()}
+            need(len(names) == len(entries), "Bu adla bir katalog zaten var.")
+            active = current["active"]
+            need(active is None or (active in entries and not entries[active]["archived"]),
+                 "Aktif katalog arşivlenemez. Çalışma alanını yeniden açın.")
+            content = json.dumps(current, ensure_ascii=False, indent=2).encode("utf8")
+            file_atomic(self.path, content)
+            try:
+                file_atomic(self.backup, content)
+            except OSError:
+                # The primary registry has already committed.
+                pass
+            self.state, self._loaded = current, deepcopy(current)
 
 
 def create_layout(folder):
@@ -190,7 +288,7 @@ def copy_linked_drawings(database):
                 if not library:
                     continue
                 if kind == "symbols":
-                    stored = collect_category_symbol(root / kind, category, original[field], None, library)
+                    stored = collect_category_symbol(root / kind, category, original[field], library)
                 else:
                     path = library / (name + ".kicad_mod")
                     if not path.is_file():
@@ -271,6 +369,11 @@ def old_catalog_has_identity(database):
 
 def initialize_registry(base, direct=None):
     registry = LibraryRegistry(base)
+    if registry.workspace and direct is not None:
+        import_workspace_catalog(registry, direct)
+        return registry
+    if registry.recovered:
+        registry.save()
     if registry.path.exists():
         if direct is not None and direct != registry.base:
             sync_catalog_copy(direct, registry.folder('default'))
@@ -304,56 +407,61 @@ def initialize_registry(base, direct=None):
     return registry
 
 
-def bind_catalog_project(database, dbl, project):
-    destination = asset_root(database.parent)
-    missing_count = 0
-    with closing(sqlite3.connect(database)) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
-        for ipn, category, symbol, footprint, model in connection.execute(
-            "SELECT id, category, symbol, footprint, model_3d FROM resistors"
-        ).fetchall():
-            part = dict(id=ipn,category=category, symbol=symbol, footprint=footprint, model_3d=model)
-            original = part.copy()
-            missing_count += bool(collect_catalog_assets(database, part, connection=connection))
-            if part != original:
-                connection.execute("UPDATE resistors SET symbol = ?, footprint = ?, model_3d = ? WHERE id = ?",
-                                   (part["symbol"], part["footprint"], part["model_3d"], ipn))
-                remember_part_sources(connection, ipn, original, part)
-        sym = [(f"KPY_{catalog_id(connection)}_Catalog", "Database", dbl)]
-        fp = []
-        for alias, kind, filename in connection.execute("SELECT alias, kind, filename FROM catalog_libraries"):
-            if kind not in ("symbols", "footprints") or Path(filename).name != filename:
-                raise ValueError("Katalog kütüphane yolu geçersiz.")
-            asset = destination / kind / filename
-            if asset.exists():
-                (sym if kind == "symbols" else fp).append((alias, "KiCad", asset))
-        changes = {}
-        for filename, root_name, entries in (("sym-lib-table", "sym_lib_table", sym), ("fp-lib-table", "fp_lib_table", fp)):
-            if entries:
-                path = project.parent / filename
-                updated = project_library_table(path, root_name, entries)
-                if not path.exists() or path.read_text(encoding="utf-8-sig") != updated:
-                    changes[path] = updated.encode("utf-8")
-        apply_files(changes, HOME / "backups" / ("project_bind_" + stamp()), commit=connection.commit)
-    return missing_count
+
+
+def import_workspace_catalog(registry, source):
+    entries = registry.state["libraries"]
+    if not registry.path.exists() and not registry.recovered:
+        entries.clear()
+        registry.state["active"] = None
+    for key in entries:
+        marker = registry.folder(key) / ".migrated_from"
+        if marker.is_file() and Path(marker.read_text("utf8")) == source / "parts.sqlite":
+            need(not entries[key].get("archived"), "Önce kütüphaneyi arşivden çıkar.")
+            if registry.state["active"] != key or registry.recovered:
+                registry.state["active"] = key
+                registry.save()
+            return
+    key = "default" if not entries else uuid4().hex
+    destination = registry.folder(key)
+    need(destination.resolve() == destination, "Geçersiz katalog yolu.")
+    name = source.name
+    names = {item["name"].casefold() for item in entries.values()}
+    number = 1
+    while name.casefold() in names:
+        number += 1
+        name = f"{source.name} ({number})"
+    sync_catalog_copy(source, destination)
+    entries[key] = {"name": name, "archived": False}
+    registry.state["active"] = key
+    registry.save()
 
 
 def openbase(path):
     path = Path(path).resolve()
     direct = path if (path/'parts.sqlite').is_file() and not (path/LAYOUT_MARKER).exists() and path.name.casefold() != CENTRAL_DIR.casefold() else None
     central_parent = path.parent if direct else path
-    if (path.parent.parent / LAYOUT_MARKER).is_file() and path.parent.name.casefold() == 'catalogs':
+    selected_catalog = path.parent.name.casefold() == 'catalogs' and any(
+        (path.parent.parent / marker).is_file() for marker in (LAYOUT_MARKER, WORKSPACE_MARKER))
+    if selected_catalog:
         registry = LibraryRegistry(path.parent.parent)
         key = path.name.lower()
-        entry = registry.state['libraries'].get(key)
-        need(entry is not None and registry.folder(key) == path, 'Seçilen katalog kayıtlı değil.')
-        need(not entry.get('archived'), 'Önce kütüphaneyi arşivden çıkar.')
     else:
         registry = initialize_registry(central_parent, direct)
-        key = registry.state['active']
-    database, dbl = registry.open(key)
-    if key != registry.state['active']:
+        key = "default" if direct and not registry.workspace else registry.state["active"]
+    if selected_catalog or direct:
+        entry = registry.state['libraries'].get(key)
+        need(entry is not None and (not selected_catalog or registry.folder(key) == path), 'Seçilen katalog kayıtlı değil.')
+        need(not entry.get('archived'), 'Önce kütüphaneyi arşivden çıkar.')
+    native = None if selected_catalog or direct else registry.remembered_native()
+    if native:
+        database = dbl = native
+    else:
+        database, dbl = registry.open(key) if key else (None, None)
+    if key != registry.state['active'] or not registry.path.exists():
         registry.state['active'] = key
         registry.save()
+    if selected_catalog or direct:
+        (registry.base / ".kpm-active-library").unlink(missing_ok=True)
     file_atomic(HOME/'last.json', json.dumps({'base':str(registry.base)}).encode('utf8'))
     return database, dbl, registry

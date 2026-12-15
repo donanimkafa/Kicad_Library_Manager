@@ -41,3 +41,11 @@ def product_fields(product, supplier):
               "maker": product.details.get("Üretici"), "description": product.description,
               "datasheet": product.datasheet}
     return {key: value.strip() for key, value in values.items() if isinstance(value, str) and value.strip()}
+
+def matching_parts(records, field, product):
+    def normalized(value):
+        return (value or "").strip().casefold()
+
+    code, mpn = normalized(product.code), normalized(product.mpn)
+    return [key for key, row in records if
+            (code and normalized(row[field]) == code) or (mpn and normalized(row["mpn"]) == mpn)]

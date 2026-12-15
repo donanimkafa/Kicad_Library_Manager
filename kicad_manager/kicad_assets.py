@@ -2,13 +2,10 @@
 
 from functools import lru_cache
 from pathlib import Path
-import json
 import os
 import re
-import subprocess
-import tempfile
 
-from .common import kicad_config_dir, kicad_python, kid
+from .common import kicad_config_dir, kid
 from .library_tables import env_for, global_tables
 from .sexpr import sexpr_children
 
@@ -31,10 +28,25 @@ def stock_footprints(directory):
     )
 
 
-@lru_cache(maxsize=128)
-def footprint_geometry(directory, entry):
+def entry_path(directory, entry, field):
     library, name = entry.split(":", 1)
-    source = directory / f"{library}.pretty" / f"{name}.kicad_mod"
+    if field == "symbol":
+        return directory / (library + ".kicad_sym")
+    return directory / (library + ".pretty") / (name + ".kicad_mod")
+
+
+def file_version(path):
+    stat = path.stat()
+    return stat.st_mtime_ns, stat.st_size, stat.st_ino
+
+
+def footprint_geometry(directory, entry):
+    source = entry_path(directory, entry, "footprint")
+    return _footprint_geometry(source, file_version(source))
+
+
+@lru_cache(maxsize=128)
+def _footprint_geometry(source, version):
     stack = [[]]
     for token in re.findall(r'"(?:[^"\\]|\\.)*"|[^\s()"]+|[()]', source.read_text(encoding="utf-8-sig")):
         if token == "(":
@@ -105,43 +117,3 @@ def find_asset_library(alias, kind, project, standard):
     if project is not None and (project / (alias + suffix)).exists():
         return project / (alias + suffix)
     return Path(os.environ.get(variable) or standard / kind) / (alias + suffix)
-
-
-def project_board_footprint(schematic, entry, refs):
-    if schematic is None or not refs:
-        return None
-    board = schematic.with_suffix(".kicad_pcb")
-    if not board.is_file():
-        return None
-    return extract_board_footprint(board, board.stat().st_mtime_ns, entry, tuple(refs))
-
-
-@lru_cache(maxsize=64)
-def extract_board_footprint(board, modified, entry, refs):
-    python = kicad_python()
-    script = '''
-import json
-import sys
-import pcbnew as pcb
-board_name, library, entry, refs = sys.argv[1:]
-references = set(json.loads(refs))
-board = pcb.LoadBoard(board_name)
-for footprint in board.GetFootprints():
-    if footprint.GetReference() in references and footprint.GetFPIDAsString() == entry:
-        if footprint.GetLayer() == pcb.B_Cu:
-            footprint.Flip(footprint.GetPosition(), pcb.FLIP_DIRECTION_LEFT_RIGHT)
-        footprint.SetOrientationDegrees(0)
-        footprint.SetPosition(pcb.VECTOR2I(0, 0))
-        pcb.PCB_IO_KICAD_SEXPR().FootprintSave(library, footprint)
-        break
-'''
-    with tempfile.TemporaryDirectory(prefix="kicad-board-footprint-") as folder:
-        library = Path(folder) / "embedded.pretty"
-        library.mkdir()
-        subprocess.run(
-            [str(python), "-c", script, str(board), str(library), entry, json.dumps(refs)],
-            check=True, timeout=30, capture_output=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        footprint = library / f"{entry.partition(':')[2]}.kicad_mod"
-        return footprint.read_bytes() if footprint.is_file() else None

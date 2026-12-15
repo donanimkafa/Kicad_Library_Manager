@@ -1,30 +1,34 @@
 """KiCad Manager — main window."""
 
-from contextlib import closing
-from pathlib import Path
-from tkinter import messagebox
-from tkinter import simpledialog
 from tkinter import ttk
-import sqlite3
 import tkinter as tk
 
-from .catalog_dialogs import NewCategoryDialog
 from .catalog_browser import CatalogBrowser, NAVY, TEAL, PAPER, INK, MUTED, LINE, label
-from .catalog_store import openbase
-from .catalog_ui import CatalogWindow
-from .github_ui import GitHubTab
+from .catalog_data import registry_snapshot
+from .common import file_atomic
+from .native_parts import is_native
+from .native_part_ui import PartEditorPanel
 from .api_settings import ApiSettingsTab
 from .libraries_ui import LibrariesTab
-from .projects_ui import ProjectsTab
 from .supplier_ui import FIELD_SUPPLIERS, SupplierTab
-from .widgets import action_menu
 
 
 class CategoryWindow:
-    def __init__(self, window, database, dbl, registry=None, show_categories=False):
+    def __init__(self, window, database, dbl, registry=None, show_libraries=False, *, snapshot=None,
+                 restore_native=True):
+        startup_error = ""
+        if registry and database is None and restore_native:
+            database = dbl = registry.remembered_native()
+        if registry and is_native(database) and snapshot is None:
+            try:
+                snapshot = registry_snapshot(database)
+            except (OSError, ValueError, IndexError) as error:
+                startup_error = f"{database.name} açılamadı: {error}. Başka bir kütüphane seçebilirsiniz."
+                database = dbl = None
+                show_libraries = True
         self.window, self.database, self.dbl = window, database, dbl
         self.registry = registry
-        window.title("KiCad Parça Yöneticisi · Kategoriler")
+        window.title("KiCad Parça Yöneticisi")
         window.geometry(f"{min(1480,window.winfo_screenwidth()-40)}x{min(880,window.winfo_screenheight()-90)}")
         window.minsize(880, 520)
         style = ttk.Style(window)
@@ -60,37 +64,54 @@ class CategoryWindow:
                 chip.create_line(*coords, fill="#53c9bb", width=2)
         label(brand, "KiCad\nManager", size=14, bold=True, color="white", justify="left").pack(side="left")
         label(rail, "Çalışma alanı", size=9, color="#acc0ce").pack(anchor="w", padx=15)
-        active = registry.state["libraries"][registry.state["active"]]["name"] if registry else database.parent.name
-        workspace = tk.Button(rail, text=active, bg="#243c4d", fg="white", relief="flat", anchor="w",
+        active = registry.base.name if registry else database.parent.name
+        catalog_key = None
+        if registry and database and not is_native(database):
+            catalog_key = next((key for key in registry.state["libraries"]
+                                if registry.folder(key) / "parts.sqlite" == database), None)
+        target_name = database.stem if is_native(database) else (
+            registry.state["libraries"][catalog_key]["name"] if catalog_key else active)
+        workspace = tk.Button(rail, text=target_name, bg="#243c4d", fg="white", relief="flat", anchor="w",
                               padx=10, pady=7, wraplength=146, command=lambda: self.navigate("Kütüphaneler"))
         workspace.pack(fill="x", padx=10, pady=(5, 20))
         if not registry:
             workspace.configure(state="disabled", disabledforeground="white")
-        label(rail, "KiCad Manager  ·  v2.9.0 Beta 1", size=9, color="#acc0ce").pack(side="bottom", padx=15, pady=15)
+        label(rail, "KiCad Manager  ·  v2.9.0 Beta 2", size=9, color="#acc0ce").pack(side="bottom", padx=15, pady=15)
         main = tk.Frame(self.body, bg=PAPER, padx=14, pady=12)
         main.pack(side="left", fill="both", expand=True)
         self.crumb = label(main, size=10, color=MUTED)
         self.crumb.pack(fill="x", pady=(0, 6))
         footer = tk.Frame(main, bg=PAPER)
         footer.pack(side="bottom", fill="x", pady=(7, 0))
-        label(footer, "●  Yerel katalog", color=TEAL, size=9).pack(side="right")
+        label(footer, "●  Yerel çalışma alanı", color=TEAL, size=9).pack(side="right")
         label(footer, active, color=MUTED, size=9).pack(side="left")
         host = tk.Frame(main, bg=PAPER)
         host.pack(fill="both", expand=True)
+        self.host = host
+        self.editor = None
         self.pages = {}
         self.nav = {}
         self.nav_icons = {}
-        self.catalog = CatalogBrowser(host, database, self.edit_part, self.add_part,
-                                      self.import_project, self.search_product, lambda ipn: self.projects.usage(ipn))
-        categories = ttk.Frame(host, padding=12)
-        self.projects = ProjectsTab(host, database, dbl, registry, self.refresh, self.change_catalog)
-        self.suppliers = SupplierTab(host, on_catalog=self.supplier_part)
-        self.pages.update({"Katalog": self.catalog, "Projeler": self.projects, "Tedarikçi Arama": self.suppliers})
+        if database is not None:
+            self.catalog = CatalogBrowser(host, database, self.edit_part, self.add_part, self.search_product)
+            self.pages["Katalog"] = self.catalog
+        else:
+            page = ttk.Frame(host, padding=16)
+            ttk.Button(page, text="Çalışılacak kütüphaneyi seç veya oluştur",
+                       command=lambda: self.navigate("Kütüphaneler")).pack(anchor="w")
+            self.pages["Katalog"] = page
         if registry is not None:
-            self.pages["Kütüphaneler"] = LibrariesTab(host, registry, self.activate_library)
-            window.title(f"KiCad Library & Project Manager  2.9.0 Beta 1 · {active}")
-        self.pages["Kategoriler"] = categories
-        self.pages["GitHub"] = GitHubTab(host, database.parent / "github.local.json", self.refresh, active)
+            self.all_parts = CatalogBrowser(host, None, self.edit_source, None, self.search_product,
+                                            sources=self.library_sources)
+            self.pages["Tüm Parçalar"] = self.all_parts
+        self.suppliers = SupplierTab(host, on_catalog=self.supplier_part)
+        self.pages["Tedarikçi Arama"] = self.suppliers
+        if registry is not None:
+            self.pages["Kütüphaneler"] = LibrariesTab(host, registry, self.activate_library, self.refresh,
+                                                      database if is_native(database) else None, catalog_key=catalog_key, show_editor=self.show_editor,
+                                                      open_catalog=self.open_catalog)
+            self.pages["Kütüphaneler"].status.set(startup_error)
+            window.title(f"KiCad Library Manager  2.9.0 Beta 2 · {active}")
         self.pages["API Ayarları"] = ApiSettingsTab(host)
         for name in self.pages:
             row = tk.Frame(rail, bg=NAVY)
@@ -106,27 +127,20 @@ class CategoryWindow:
             btn.pack(side="left", fill="x", expand=True)
             self.nav[name] = btn
             self.nav_icons[name] = icon
-        buttons = ttk.Frame(categories)
-        buttons.pack(fill="x", pady=12)
-        self.open_button = ttk.Button(buttons, text="Kategoriyi aç", command=self.open)
-        self.open_button.pack(side="left", padx=(0, 8))
-        ttk.Button(buttons, text="Kategori ekle", command=self.add).pack(side="left", padx=(0, 8))
-        self.category_menu = action_menu(buttons, "Kategoriyi düzenle", (
-            ("Yeniden adlandır", self.rename), ("Kategori sil", self.remove)))
-        self.category_menu.pack(side="left")
-        ttk.Button(buttons, text="KiCad dosya yolunu kopyala", command=self.copy_path).pack(side="right")
-        self.table = ttk.Treeview(categories, columns=("name", "count"), show="headings", selectmode="browse")
-        self.table.heading("name", text="Kategori")
-        self.table.heading("count", text="Parça sayısı")
-        self.table.column("count", width=120, stretch=False, anchor="center")
-        self.table.pack(fill="both", expand=True)
-        self.table.bind("<Double-1>", self.open)
-        self.table.bind("<Return>", self.open)
-        self.table.bind("<<TreeviewSelect>>", self.update_actions)
-        self.status = tk.StringVar()
-        ttk.Label(categories, textvariable=self.status).pack(anchor="w", pady=(8, 0))
-        self.refresh()
-        self.navigate("Kategoriler" if show_categories else "Katalog")
+        if database is not None:
+            self.catalog.reload(snapshot)
+        if registry:
+            tk.Button(rail, text="Genel arama   Ctrl+K", command=self.global_search, bg="#244353",
+                      fg="white", relief="flat", cursor="hand2", pady=7).pack(fill="x", padx=9, pady=12)
+            self.body.search_catalog = self.global_search
+            if not getattr(window, "_catalog_shortcut", False):
+                def dispatch(event):
+                    for child in reversed(window.winfo_children()):
+                        if hasattr(child, "search_catalog") and child.winfo_manager():
+                            return child.search_catalog(event)
+                window.bind("<Control-k>", dispatch, add="+")
+                window._catalog_shortcut = True
+        self.navigate("Kütüphaneler" if show_libraries else "Katalog")
 
     @staticmethod
     def draw_nav_icon(c, name):
@@ -137,8 +151,10 @@ class CategoryWindow:
             for x in (3, 12):
                 for y in (3, 12):
                     c.create_rectangle(x, y, x+6, y+6, outline=stroke, width=1.5)
-        elif name == "Projeler":
-            line(2, 17, 2, 5, 8, 5, 10, 8, 20, 8, 20, 18, 2, 18)
+        elif name == "Tüm Parçalar":
+            for y in (5, 11, 17):
+                line(3, y, 5, y)
+                line(9, y, 19, y)
         elif name == "Tedarikçi Arama":
             c.create_oval(3, 3, 14, 14, outline=stroke, width=1.5)
             line(13, 13, 20, 20)
@@ -146,24 +162,30 @@ class CategoryWindow:
             line(2, 7, 11, 2, 20, 7, 11, 12, 2, 7)
             for y in (11, 15):
                 line(2, y, 11, y+5, 20, y)
-        elif name == "Kategoriler":
-            for y in (5, 11, 17):
-                line(3, y, 5, y)
-                line(9, y, 19, y)
         elif name == "API Ayarları":
             c.create_oval(2, 3, 12, 13, outline=stroke, width=1.5)
             line(11, 12, 18, 19, 21, 16, 18, 13)
-        else:
-            line(6, 5, 6, 17)
-            line(6, 13, 12, 13, 17, 8, 17, 5)
-            for x, y in ((6, 4), (6, 18), (17, 4)):
-                c.create_oval(x-2, y-2, x+2, y+2, outline=stroke, width=1.5)
+
+    def global_search(self, event=None):
+        self.navigate("Tüm Parçalar")
+        if self.editor is None:
+            self.all_parts.focus_search()
+        return "break"
 
     def navigate(self, name):
-        github = self.pages["GitHub"]
-        if name != "GitHub" and github.worker is not None:
-            self.window.bell()
+        if self.editor is not None and not self.editor.close():
             return
+        if self.registry and name != "Tedarikçi Arama":
+            bar = getattr(self.pages["Kütüphaneler"], "target_bar", None)
+            if bar is not None and bar.winfo_exists():
+                bar.destroy()
+        self.current_page = name
+        if name == "Katalog" and self.database is not None:
+            self.catalog.favorites.reload()
+            if self.catalog.table.stars or self.catalog.favorites.keys:
+                self.catalog.filter()
+        if name == "Tüm Parçalar":
+            self.all_parts.scan_sources()
         for key, page in self.pages.items():
             if key != name:
                 page.pack_forget()
@@ -172,11 +194,26 @@ class CategoryWindow:
             self.nav[key].master.configure(bg=bg)
             self.nav_icons[key].configure(bg=bg)
         self.pages[name].pack(fill="both", expand=True)
-        self.crumb.configure(text="Kütüphane   /   " + ("Tüm parçalar" if name == "Katalog" else name))
+        self.crumb.configure(text="Kütüphane   /   " + name)
 
-    def import_project(self):
-        self.navigate("Projeler")
-        self.projects.choose()
+
+    def library_sources(self):
+        sources = []
+        for key, item in self.registry.state["libraries"].items():
+            label = item["name"] + " · Katalog" + (" · Arşivde" if item["archived"] else "")
+            sources.append((self.registry.folder(key) / "parts.sqlite", label, item["archived"]))
+        for folder, pattern, kind in (("symbols", "*.kicad_sym", "Şematik"),
+                                      ("footprints", "*.pretty", "Footprint")):
+            for path in sorted((self.registry.native_root / folder).glob(pattern)):
+                if (folder == "symbols" and path.is_file()) or (folder == "footprints" and path.is_dir()):
+                    sources.append((path, f"{path.stem} · {kind}", False))
+        return sources
+
+    def edit_source(self, part):
+        db = part["source"]
+        dbl = db if is_native(db) else db.parent / "ParcaKatalogu.kicad_dbl"
+        self.show_editor(db, dbl, category=part["category"], ipn=part["id"],
+                         library_name=part["library"], after_close=self.all_parts.scan_sources)
 
     def search_product(self, field, part):
         self.navigate("Tedarikçi Arama")
@@ -189,167 +226,75 @@ class CategoryWindow:
         self.suppliers.search()
 
     def supplier_part(self, field, product):
-        matches = [p for p in self.catalog.snap.parts.values()
-                   if (product.mpn and p["mpn"].casefold() == product.mpn.casefold())
-                   or (product.code and p[field] == product.code)]
-        if len(matches) == 1:
-            part = matches[0]
-            self.edit_part(part["category"], part["id"], supplier=(field, product))
-        else:
-            self.add_part(None, supplier=(field, product))
+        if self.registry:
+            libraries = self.pages["Kütüphaneler"]
+            libraries.choose_target(self.suppliers, lambda key: libraries.open_part_editor(key, (field, product)))
+            return
+        self.add_part(None, supplier=(field, product))
 
     def add_part(self, category, supplier=None):
-        categories = self.catalog.snap.cats
-        if not categories:
-            self.add()
-            categories = self.catalog.snap.cats
-        if category or len(categories) == 1:
-            self.edit_part(category or categories[0], supplier=supplier)
-        elif categories:
-            dialog = tk.Toplevel(self.window)
-            dialog.title("Parça ekle")
-            dialog.transient(self.window)
-            ttk.Label(dialog, text="Yeni parçanın kategorisi").pack(anchor="w", padx=16, pady=(15, 4))
-            choice = ttk.Combobox(dialog, values=categories, state="readonly", width=32)
-            choice.current(0)
-            choice.pack(padx=16)
-            def proceed(*_):
-                chosen = choice.get()
-                dialog.destroy()
-                self.edit_part(chosen, supplier=supplier)
-            ttk.Button(dialog, text="Devam et", command=proceed).pack(anchor="e", padx=16, pady=12)
-            dialog.bind("<Return>", proceed)
-            dialog.bind("<Escape>", lambda _: dialog.destroy())
-            dialog.grab_set()
-            choice.focus_set()
+        self.edit_part(category, supplier=supplier)
 
     def edit_part(self, category, ipn=None, supplier=None):
-        editor = tk.Toplevel(self.window)
-        editor.transient(self.window)
-        def close():
-            editor.destroy()
-            self.refresh()
-        def transfer(path, chosen_category):
-            close()
-            self.navigate("Projeler")
-            self.projects.scan(path, category_hint=chosen_category)
-        view = CatalogWindow(editor, self.database, self.dbl, category, self.registry, on_back=close,
-                             on_project=transfer, back_label="Kapat")
-        if ipn and view.table.exists(ipn):
-            view.table.selection_set(ipn)
-            view.table.see(ipn)
-            view.load_selection(None)
-        if supplier:
-            view.apply_product(*supplier)
-        editor.protocol("WM_DELETE_WINDOW", close)
-        editor.grab_set()
+        self.show_editor(self.database, self.dbl, category=category, ipn=ipn, supplier=supplier)
 
-    def change_catalog(self, directory):
-        database, connection, registry = openbase(Path(directory))
-        self.body.destroy()
-        CategoryWindow(self.window, database, connection, registry)
+    def show_editor(self, database, dbl, after_close=None, **options):
+        if self.editor is not None and not self.editor.close():
+            return
+        page = self.pages[self.current_page]
+        previous_title = self.crumb.cget("text")
 
-    def refresh(self, selected=None):
-        self.catalog.reload()
-        if selected is None and self.table.selection():
-            selected = self.table.selection()[0]
-        self.table.delete(*self.table.get_children())
-        with closing(sqlite3.connect(self.database)) as connection:
-            rows = connection.execute(
-                "SELECT c.name, COUNT(p.id) FROM categories c LEFT JOIN resistors p "
-                "ON c.name = p.category GROUP BY c.name ORDER BY c.name"
-            ).fetchall()
-        for name, count in rows:
-            self.table.insert("", "end", iid=name, values=(name, count))
-        if selected and self.table.exists(selected):
-            self.table.selection_set(selected)
-            self.table.see(selected)
-        self.status.set(f"{len(rows)} kategori · {sum(count for _, count in rows)} parça")
-        self.update_actions()
+        def restore():
+            self.editor = None
+            page.pack(fill="both", expand=True)
+            self.crumb.configure(text=previous_title)
+            if database == self.database:
+                self.refresh()
+            if self.registry:
+                libraries = self.pages["Kütüphaneler"]
+                libraries.refresh(next(iter(libraries.table.selection()), None))
+            if after_close:
+                after_close()
 
-    def update_actions(self, _event=None):
-        state = ["!disabled"] if self.table.selection() else ["disabled"]
-        self.open_button.state(state)
-        self.category_menu.state(state)
+        panel = PartEditorPanel(self.host, database, dbl, restore, **options)
+        self.editor = panel
+        page.pack_forget()
+        panel.pack(fill="both", expand=True)
+        title = options.get("library_name") or options.get("category") or database.stem
+        self.crumb.configure(text=f"{self.current_page}   /   {title}   /   Parça")
+        panel.view.table.focus_set()
+        return panel
 
-    def selection(self):
-        selected = self.table.selection()
-        if selected:
-            return selected[0]
-        self.status.set("Önce bir kategori seç.")
-        return None
+    def refresh(self):
+        if is_native(self.database) and not self.database.exists():
+            self.registry.base.joinpath(".kpm-active-library").unlink(missing_ok=True)
+            key = self.registry.state["active"]
+            db, dbl = self.registry.open(key) if key else (None, None)
+            self.activate_library(db, dbl)
+            return
+        if self.database is not None:
+            self.catalog.reload()
 
-    def add(self):
-        result = NewCategoryDialog(self.window, title="Yeni kategori").result
-        if result:
-            self.edit_name(new_category=result)
-
-    def rename(self):
-        current = self.selection()
-        if current:
-            self.edit_name(current)
-
-    def edit_name(self, current=None, new_category=None):
-        if new_category:
-            name, template = new_category
+    def open_catalog(self, database, dbl):
+        if database == self.database:
+            self.navigate("Katalog")
         else:
-            name = simpledialog.askstring("Kategori adı", "Kategori adı", initialvalue=current, parent=self.window)
-        if name is None:
-            return
-        name = name.strip()
-        if not name:
-            messagebox.showwarning("Kategori adı", "Kategori adı boş olamaz.", parent=self.window)
-            return
+            self.activate_library(database, dbl, show_libraries=False)
+
+    def activate_library(self, database, dbl, *, show_libraries=True):
+        pref = self.registry.base / ".kpm-active-library"
+        replacement = None
         try:
-            with closing(sqlite3.connect(self.database)) as connection, connection:
-                if current is None:
-                    connection.execute("INSERT INTO categories (name, template) VALUES (?, ?)", (name, template))
-                else:
-                    connection.execute("UPDATE categories SET name = ? WHERE name = ?", (name, current))
-                    connection.execute("UPDATE resistors SET category = ? WHERE category = ? COLLATE NOCASE", (name, current))
-        except sqlite3.IntegrityError:
-            messagebox.showwarning("Kategori adı", "Bu adla bir kategori zaten var.", parent=self.window)
+            snapshot = registry_snapshot(database) if database is not None else None
+            replacement = CategoryWindow(self.window, database, dbl, self.registry, show_libraries=show_libraries,
+                                         snapshot=snapshot, restore_native=False)
+            if is_native(database):
+                file_atomic(pref, database.relative_to(self.registry.native_root).as_posix().encode())
+            else:
+                pref.unlink(missing_ok=True)
+        except (OSError, ValueError, IndexError) as error:
+            if replacement is not None:
+                replacement.body.destroy()
+            self.pages["Kütüphaneler"].status.set(f"Kütüphane açılamadı: {error}")
             return
-        except sqlite3.Error as error:
-            messagebox.showerror("Kategori kaydedilemedi", str(error), parent=self.window)
-            return
-        self.refresh(name)
-
-    def remove(self):
-        name = self.selection()
-        if not name:
-            return
-        if int(self.table.item(name, "values")[1]):
-            messagebox.showwarning("Kategori dolu", "Yalnızca boş kategoriler silinebilir.", parent=self.window)
-            return
-        if not messagebox.askyesno("Kategori sil", f"“{name}” kategorisi silinsin mi?", parent=self.window):
-            return
-        try:
-            with closing(sqlite3.connect(self.database)) as connection, connection:
-                cursor = connection.execute(
-                    "DELETE FROM categories WHERE name = ? AND NOT EXISTS "
-                    "(SELECT 1 FROM resistors WHERE category = ? COLLATE NOCASE)", (name, name)
-                )
-                if cursor.rowcount == 0:
-                    self.status.set("Kategori silinemedi. Listeyi yenileyip tekrar dene.")
-                    return
-        except sqlite3.Error as error:
-            messagebox.showerror("Kategori silinemedi", str(error), parent=self.window)
-            return
-        self.refresh()
-
-    def open(self, event=None):
-        if event and event.type == tk.EventType.ButtonPress and not self.table.identify_row(event.y):
-            return
-        name = self.selection()
-        if name:
-            self.edit_part(name)
-
-    def activate_library(self, database, dbl):
         self.body.destroy()
-        CategoryWindow(self.window, database, dbl, self.registry, show_categories=True)
-
-    def copy_path(self):
-        self.window.clipboard_clear()
-        self.window.clipboard_append(str(self.dbl))
-        self.status.set("KiCad bağlantı dosyasının yolu kopyalandı.")

@@ -3,7 +3,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from tkinter import filedialog
 from tkinter import messagebox
 from tkinter import simpledialog
 from tkinter import ttk
@@ -16,6 +15,8 @@ import xml.etree.ElementTree as ET
 from .catalog_audit import audit_catalog
 from .catalog_data import TECHNICAL_TEMPLATES
 from .catalog_store import prepare_catalog
+from .native_parts import NativeParts, is_native
+import json
 from .kicad_assets import footprint_geometry
 from .previews import render_library_entry
 
@@ -240,16 +241,20 @@ class NewLibraryDialog(simpledialog.Dialog):
         return True
 
 
-class CatalogAuditDialog(simpledialog.Dialog):
-    def __init__(self, parent, database, dbl):
+class CatalogAuditDialog(ttk.Frame):
+    def __init__(self, parent, database, dbl, *, read_only=False):
+        super().__init__(parent, padding=12)
+        self.read_only = read_only
         self.database = database
         self.dbl = dbl
         self.timer = None
         self.worker = ThreadPoolExecutor(max_workers=1)
-        try:
-            super().__init__(parent, title="Kütüphane kontrolü")
-        finally:
-            self.worker.shutdown(wait=False, cancel_futures=True)
+        self.buttonbox()
+        frame = ttk.Frame(self)
+        frame.pack(fill="both", expand=True)
+        self.body(frame)
+        self.place(x=0, y=0, relwidth=1, relheight=1)
+        self.table.focus_set()
 
     def body(self, frame):
         self.status = tk.StringVar(value="Katalog dosyaları kontrol ediliyor…")
@@ -265,25 +270,31 @@ class CatalogAuditDialog(simpledialog.Dialog):
         for column, title, width in zip(columns, ("Durum", "IPN", "Kategori", "Bulgular"), (72, 155, 120, 530)):
             self.table.heading(column, text=title)
             self.table.column(column, width=width)
-        self.table.bind("<Double-1>", self.edit_part)
-        self.table.bind("<Return>", self.edit_part)
+        if not self.read_only:
+            self.table.bind("<Double-1>", self.edit_part)
+            self.table.bind("<Return>", self.edit_part)
         self.refresh_audit()
         return self.table
 
     def buttonbox(self):
         bar = ttk.Frame(self, padding=8)
-        bar.pack()
-        ttk.Button(bar, text="Parçayı düzenle", command=self.edit_part).pack(side="left", padx=4)
-        ttk.Button(bar, text="Kapat", command=self.cancel).pack(side="left")
-        self.bind("<Escape>", self.cancel)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Geri", command=self.destroy).pack(side="left")
+        ttk.Label(bar, text="Kütüphane kontrolü").pack(side="left", padx=10)
+        if not self.read_only:
+            ttk.Button(bar, text="Parçayı düzenle", command=self.edit_part).pack(side="right")
 
     def refresh_audit(self):
+        if self.timer is not None:
+            self.after_cancel(self.timer)
         self.table.delete(*self.table.get_children())
         self.status.set("Katalog dosyaları kontrol ediliyor…")
         self.job = self.worker.submit(audit_catalog, self.database)
         self.timer = self.after(80, self.poll)
 
     def edit_part(self, event=None):
+        if self.read_only:
+            return
         if event is not None and event.type == tk.EventType.ButtonPress:
             row = self.table.identify_row(event.y)
         else:
@@ -301,28 +312,15 @@ class CatalogAuditDialog(simpledialog.Dialog):
             if part is None:
                 self.refresh_audit()
                 return
-            editor = tk.Toplevel(self)
-            editor.transient(self)
-            try:
-                from .catalog_ui import CatalogWindow
-
-                view = CatalogWindow(editor, database, dbl, part[0], audit_editor=True)
-                if view.table.exists(ipn):
-                    view.table.selection_set(ipn)
-                    view.table.see(ipn)
-                    view.load_selection(None)
-                editor.wait_visibility()
-                editor.grab_set()
-                self.wait_window(editor)
-            finally:
-                if editor.winfo_exists():
-                    editor.destroy()
-                if self.winfo_exists():
-                    self.grab_set()
+            if self.master.show_editor:
+                self.master.show_editor(database, dbl, category=part[0], ipn=ipn, after_close=self.refresh_audit)
+            else:
+                from .native_part_ui import PartEditorPanel
+                panel = PartEditorPanel(self, database, dbl, self.refresh_audit, category=part[0], ipn=ipn)
+                panel.place(x=0, y=0, relwidth=1, relheight=1)
         except (OSError, ValueError, sqlite3.Error, tk.TclError) as error:
             self.status.set(f"Parça açılamadı: {error}")
             return
-        self.refresh_audit()
 
     def poll(self):
         self.timer = None
@@ -341,6 +339,7 @@ class CatalogAuditDialog(simpledialog.Dialog):
     def destroy(self):
         if self.timer is not None:
             self.after_cancel(self.timer)
+        self.worker.shutdown(wait=False, cancel_futures=True)
         super().destroy()
 
 
@@ -392,6 +391,12 @@ class AlternativesDialog(simpledialog.Dialog):
         self.bind("<Escape>", self.cancel)
 
     def reload(self):
+        if is_native(self.database):
+            store = NativeParts(self.database)
+            self.parts = [(k, r["resistance"], r["mpn"], r["footprint"]) for k,r in store.records.items() if k != self.ipn]
+            self.links = store.alternatives(self.ipn) | {k for k in store.records if self.ipn in store.alternatives(k)}
+            self.display_parts()
+            return
         with closing(sqlite3.connect(self.database)) as connection:
             links = connection.execute(
                 "SELECT CASE WHEN first_id = ? THEN second_id ELSE first_id END "
@@ -403,6 +408,9 @@ class AlternativesDialog(simpledialog.Dialog):
                 (self.ipn,),
             ).fetchall()
         self.links = {row[0] for row in links}
+        self.display_parts()
+
+    def display_parts(self):
         self.linked.delete(*self.linked.get_children())
         for part in self.parts:
             if part[0] in self.links:
@@ -424,6 +432,17 @@ class AlternativesDialog(simpledialog.Dialog):
         other = selection[0]
         first, second = sorted((self.ipn, other))
         try:
+            if is_native(self.database):
+                store = NativeParts(self.database)
+                links = store.alternatives(first)
+                if add:
+                    links.add(second)
+                else:
+                    links.discard(second)
+                store.save(first, first if store.symbols else Path(first).stem,
+                           dict(store.records[first], alternatives=json.dumps(sorted(links), ensure_ascii=False)))
+                self.reload()
+                return
             with closing(sqlite3.connect(self.database)) as connection, connection:
                 connection.execute("PRAGMA foreign_keys = ON")
                 if add:
@@ -435,7 +454,7 @@ class AlternativesDialog(simpledialog.Dialog):
                         "DELETE FROM part_alternatives WHERE first_id = ? AND second_id = ?",
                         (first, second),
                     )
-        except sqlite3.Error as error:
+        except (OSError, ValueError, sqlite3.Error) as error:
             messagebox.showerror("Alternatif bağlantısı kaydedilemedi", str(error), parent=self)
             return
         self.reload()

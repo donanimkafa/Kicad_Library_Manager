@@ -8,9 +8,9 @@ import json
 import tkinter as tk
 import traceback
 
-from .common import APP_DIR, HOME, kid, read
+from .common import APP_DIR, HOME, file_atomic, kid, read
 from .library_tables import env_for, expand
-from .storage_layout import CENTRAL_DIR
+from .storage_layout import CENTRAL_DIR, DEFAULT_WORKSPACE, WORKSPACE_MARKER, create_workspace
 from .sexpr import ch, parse, v
 from .widgets import bar, button
 
@@ -34,36 +34,62 @@ def launch():
     win.report_callback_exception=lambda t,e,b:mb.showerror('KiCad Manager',str(e) or ''.join(traceback.format_exception(t,e,b))[-1400:],parent=win)
     def start(p):
         try:
-            from .catalog_store import openbase
+            from .catalog_store import LibraryRegistry, openbase
             from .main_window import CategoryWindow
 
-            db,dbl,reg=openbase(Path(p))
-            for w in win.winfo_children():w.destroy()
-            CategoryWindow(win,db,dbl,reg);win.deiconify();return True
-        except Exception as e:mb.showerror('Katalog açılamadı',str(e));return False
+            if (p / WORKSPACE_MARKER).is_file() and not (p / 'kataloglar.local.json').exists() and not (p / 'catalogs/default/parts.sqlite').exists():
+                reg = LibraryRegistry(p)
+                if reg.recovered:
+                    db, dbl, reg = openbase(p)
+                else:
+                    reg.state = {"active": None, "libraries": {}}
+                    db = dbl = None
+                file_atomic(HOME / "last.json", json.dumps({"base": str(p)}).encode())
+            else:
+                db, dbl, reg = openbase(p)
+            previous = win.winfo_children()
+            geometry, minimum, title = win.geometry(), win.minsize(), win.title()
+            try:
+                CategoryWindow(win, db, dbl, reg, show_libraries=True)
+            except Exception:
+                for widget in win.winfo_children():
+                    if widget not in previous:
+                        widget.destroy()
+                win.minsize(*minimum)
+                win.geometry(geometry)
+                win.title(title)
+                raise
+            for widget in previous:
+                widget.destroy()
+            win.deiconify()
+        except Exception as e:mb.showerror('Çalışma alanı açılamadı',str(e),parent=win)
     bundled=APP_DIR
-    if (bundled/'KURULUM.txt').is_file() and any((bundled/name/'parts.sqlite').is_file() for name in (CENTRAL_DIR,'KiCad_Parca_Katalogu')) and start(bundled):
-        win.mainloop();return
+    preferred=None
+    if (bundled/'KURULUM.txt').is_file() and any((bundled/name/'parts.sqlite').is_file() for name in (CENTRAL_DIR,'KiCad_Parca_Katalogu')):
+        preferred=bundled
     try:
         p=Path(json.loads(read(HOME/'last.json'))['base'])
-        if p.is_dir() and ((p/'kataloglar.local.json').exists() or (p/'parts.sqlite').exists()) and start(p):
-            win.mainloop();return
+        if preferred is None and p.is_dir() and any((p/n).exists() for n in (WORKSPACE_MARKER,'kataloglar.local.json','parts.sqlite')):
+            preferred=p
     except (OSError,ValueError,KeyError):pass
-    win.title('KiCad Library & Project Manager  •  V2.9.0 Beta 1');win.geometry('730x340')
+    win.title('KiCad Library Manager  •  V2.9.0 Beta 2');win.geometry('730x220')
     f=ttk.Frame(win,padding=25);f.pack(fill='both',expand=True)
-    ttk.Label(f,text='Hangi katalogla çalışalım?',font=('Segoe UI',17,'bold'),foreground='#15455b').pack(anchor='w')
-    ttk.Label(f,text='Ana çalışma klasörünü veya mevcut katalog klasörünü seçin. Program KiCad_Kutuphane klasörünü kullanır.',wraplength=640).pack(anchor='w',pady=10)
-    opts=suggestions();choice=tk.StringVar(value=opts[0] if opts else '')
+    ttk.Label(f,text='Kütüphane çalışma alanı',font=('Segoe UI',17,'bold')).pack(anchor='w')
+    ttk.Label(f,text='Katalog, şematik ve footprint kütüphaneleriniz için bir çalışma klasörü seçin.').pack(anchor='w',pady=10)
+    opts=suggestions()
+    if preferred:opts=list(dict.fromkeys([str(preferred),*opts]))
+    opts=list(dict.fromkeys([*opts,str(DEFAULT_WORKSPACE)]))
+    choice=tk.StringVar(value=opts[0])
     ttk.Combobox(f,textvariable=choice,values=opts).pack(fill='x',ipady=5)
     def browse():
-        p=fd.askdirectory(title='Katalog veya yeni çalışma klasörünü seçin')
+        p=fd.askdirectory(title='Çalışma klasörünü seçin')
         if p:choice.set(p)
     def go():
         path=Path(choice.get()).expanduser()
+        if path==DEFAULT_WORKSPACE and not path.exists():create_workspace(path)
         if not choice.get() or not path.is_dir():mb.showwarning('Klasör','Geçerli bir klasör seçin.');return
-        if not any((path/n).exists() for n in ['kataloglar.local.json','parts.sqlite','KiCad_Parca_Katalogu/parts.sqlite',f'{CENTRAL_DIR}/parts.sqlite']):
-            if not mb.askyesno('Yeni katalog','Bu dizinde mevcut katalog bulunamadı. Yeni boş bir katalog oluşturulsun mu?'):return
+        if not any((path/n).exists() for n in ['kataloglar.local.json','parts.sqlite','KiCad_Parca_Katalogu/parts.sqlite','KiCad_DB_Deneme/parts.sqlite',f'{CENTRAL_DIR}/parts.sqlite']):
+            create_workspace(path)
         start(path)
-    t=bar(f);button(t,'Klasör seç',browse);button(t,'Kataloğu aç',go,side='right')
-    ttk.Label(f,text='Mevcut katalog ilk açılışta KiCad_Kutuphane içine kopyalanır. Sonraki değişiklikler bu merkezde saklanır.',wraplength=635).pack(anchor='w',pady=10)
+    t=bar(f);button(t,'Klasör seç',browse);button(t,'Çalışma alanını aç',go,side='right')
     win.deiconify();win.mainloop()

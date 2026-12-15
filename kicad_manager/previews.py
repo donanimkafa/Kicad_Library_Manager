@@ -3,25 +3,23 @@
 from functools import lru_cache
 from pathlib import Path
 import os
-import re
 import shutil
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 
-from .catalog_assets import embedded_symbol_library
-from .common import kicad_cli, kicad_python, kicad_share, need, put, read
-from .kicad_assets import (
-    asset_source_path,
-    find_asset_library,
-    footprint_model,
-    project_board_footprint,
-)
+from .common import kicad_cli, kicad_python, kicad_share
+from .kicad_assets import asset_source_path, entry_path, file_version, footprint_model
 from .sexpr import ch, drop, edit, parse, sub
 
 
-@lru_cache(maxsize=64)
 def render_library_entry(directory, entry, field, *, catalog=False):
+    version = file_version(entry_path(directory, entry, field))
+    return _render_entry(directory, entry, field, catalog, version)
+
+
+@lru_cache(maxsize=64)
+def _render_entry(directory, entry, field, catalog, version):
     programs = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
     cli = kicad_cli()
     inkscape = shutil.which("inkscape.com") or programs / "Inkscape" / "bin" / "inkscape.com"
@@ -66,16 +64,20 @@ def render_library_entry(directory, entry, field, *, catalog=False):
         return png.read_bytes(), len(units)
 
 
-@lru_cache(maxsize=32)
 def render_footprint_3d(directory, entry, explicit_model, schematic_folder, *, catalog=False):
     standard = kicad_share()
-    library, name = entry.split(":", 1)
     model_name = explicit_model or footprint_model(directory, entry)
     if not model_name:
         raise ValueError("Footprint için 3B model tanımlanmamış.")
     model_path = asset_source_path(model_name, schematic_folder, standard)
     if model_path is None or not model_path.is_file():
         raise ValueError("3B model dosyası bulunamadı.")
+    footprint = entry_path(directory, entry, "footprint")
+    return _render_3d(footprint, model_path, catalog, file_version(footprint), file_version(model_path))
+
+
+@lru_cache(maxsize=32)
+def _render_3d(footprint, model_path, catalog, footprint_version, model_version):
     script = '''
 import sys
 import pcbnew as pcb
@@ -116,63 +118,9 @@ pcb.SaveBoard(output, board)
         board = Path(folder) / "preview.kicad_pcb"
         image = Path(folder) / "preview.png"
         subprocess.run([str(kicad_python()), "-c", script,
-                        str(directory / f"{library}.pretty"), name, str(model_path), str(board)], **options)
+                        str(footprint.parent), footprint.stem, str(model_path), str(board)], **options)
         subprocess.run([str(kicad_cli()), "pcb", "render",
                         "--width", "960" if catalog else "300", "--height", "880" if catalog else "275",
                         "--side", "top", "--rotate", "-35,0,30",
                         "--output", str(image), str(board)], **options)
         return image.read_bytes()
-
-
-def footprint_preview(library, name, part, mode, project):
-    reference = f"{library.stem}:{name}"
-    if mode == 2:
-        return render_footprint_3d(library.parent, reference, part["model_3d"], project)
-    return render_library_entry(library.parent, reference, "footprint")[0]
-
-
-def schematic_preview(part, mode, schematic, refs=()):
-    entry = part["symbol" if mode == 0 else "footprint"]
-    if not re.fullmatch(r"[^:/\\]+:[^:/\\]+", entry):
-        raise ValueError("Geçerli kütüphane referansı bulunamadı.")
-    standard = kicad_share()
-    project = schematic.parent if schematic.is_file() else schematic
-    kind = "symbols" if mode == 0 else "footprints"
-    lib, name = entry.split(":", 1)
-    if mode == 0:
-        library_text = embedded_symbol_library(schematic, entry)
-        if library_text:
-            with tempfile.TemporaryDirectory(prefix="kicad-embedded-") as folder:
-                directory = Path(folder)
-                (directory / "embedded.kicad_sym").write_text(library_text, encoding="utf-8")
-                return render_library_entry(directory, f"embedded:{name}", "symbol")[0]
-    library = find_asset_library(lib, kind, project, standard)
-    if mode == 0:
-        if library is None or not library.is_file() or library.suffix.lower() != ".kicad_sym":
-            raise ValueError("Sembol şemada veya bağlı kütüphanelerde bulunamadı.")
-        return render_library_entry(library.parent, f"{library.stem}:{name}", "symbol")[0]
-    if library is not None and (library / f"{name}.kicad_mod").is_file():
-        return footprint_preview(library, name, part, mode, project)
-    content = project_board_footprint(schematic, entry, refs)
-    if not content:
-        raise ValueError("Footprint kütüphanede veya proje PCB dosyasında bulunamadı.")
-    with tempfile.TemporaryDirectory(prefix="kicad-board-preview-") as folder:
-        library = Path(folder) / "embedded.pretty"
-        library.mkdir()
-        (library / f"{name}.kicad_mod").write_bytes(content)
-        return footprint_preview(library, name, part, mode, project)
-
-
-def render_side(a):
-    model=getattr(a,'model_override',None) or next((p for _,p in a.models if p),None)
-    need(a.fpfile and model,'Erişilebilir model yok')
-    # Use a disposable single-footprint library. Keep the first model transform.
-    with tempfile.TemporaryDirectory(prefix='KPM_view_') as folder:
-        folder=Path(folder);lib=folder/'Preview.pretty';lib.mkdir()
-        s=read(a.fpfile);n=parse(s);changes=[sub(n[1],'Preview')]
-        m=ch(n,'model')
-        if m:
-            j=next((j for j,(_,p) in enumerate(a.models) if p==model and j<len(m)),0)
-            changes.extend(drop(z) for z in m if z is not m[j]);changes.append(sub(m[j][1],model.as_posix()))
-        put(lib/'Preview.kicad_mod',edit(s,changes))
-        return render_footprint_3d(folder,'Preview:Preview',model.as_posix(),folder)

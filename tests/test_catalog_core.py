@@ -44,7 +44,7 @@ class TestCatalogCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, mock.patch(
             "kicad_manager.library_tables.kicad_config_dir", return_value=Path(tmp)
         ), mock.patch.object(portable, "HOME", Path(tmp)):
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             catalog = root / "Library"
             catalog_store.create_layout(catalog)
             db, dbl = catalog_store.prepare_catalog(catalog)
@@ -66,6 +66,21 @@ class TestCatalogCore(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "başka kaynağa"):
                 portable.direct_catalog_tables(db)
 
+    def test_direct_legacy_folder_overrides_active_catalog(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(catalog_store, "HOME", Path(tmp)):
+            root = Path(tmp).resolve()
+            legacy = root / "Legacy"
+            legacy.mkdir()
+            catalog_store.prepare_catalog(legacy)
+            expected, _, registry = catalog_store.openbase(legacy)
+            _, second, _ = registry.create("Second")
+            self.assertEqual(catalog_store.openbase(second.parent)[0], second)
+            preference = registry.base / ".kpm-active-library"
+            preference.write_text("symbols/Old.kicad_sym")
+            self.assertEqual(catalog_store.openbase(legacy)[0], expected)
+            self.assertFalse(preference.exists())
+            self.assertEqual(catalog_store.openbase(registry.base)[0], expected)
+
     def test_open_selected_catalog_and_remember_it(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(catalog_store, "HOME", Path(tmp)):
             registry = catalog_store.initialize_registry(Path(tmp))
@@ -80,39 +95,6 @@ class TestCatalogCore(unittest.TestCase):
                 self.assertEqual(dbl.parent, expected.parent)
                 self.assertEqual(opened.state["active"], key)
 
-    def test_bind_project_restores_tables_and_database_on_write_failure(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(catalog_store, "HOME", Path(tmp)):
-            catalog = Path(tmp) / "catalog"
-            catalog_store.create_layout(catalog)
-            db, dbl = catalog_store.prepare_catalog(catalog)
-            (catalog / "footprints" / "Example.pretty").mkdir()
-            with closing(sqlite3.connect(db)) as conn, conn:
-                conn.execute("INSERT INTO catalog_libraries VALUES ('Example', 'footprints', 'Example.pretty')")
-                conn.execute("INSERT INTO resistors (id, symbol, footprint, resistance, part_code) "
-                             "VALUES ('part', 'Original:R', '', '', '')")
-
-            project = Path(tmp) / "example.kicad_pro"
-            symbol_table = project.parent / "sym-lib-table"
-            footprint_table = project.parent / "fp-lib-table"
-            original = b"(sym_lib_table\r\n)\r\n"
-            symbol_table.write_bytes(original)
-
-            def collect(database, part, connection):
-                part["symbol"] = "Updated:R"
-
-            def write(path, data):
-                if path == footprint_table:
-                    raise PermissionError("locked")
-                catalog_store.file_atomic(path, data)
-
-            with mock.patch.object(catalog_store, "collect_catalog_assets", side_effect=collect), \
-                    mock.patch("kicad_manager.common.file_atomic", side_effect=write):
-                with self.assertRaises(PermissionError):
-                    catalog_store.bind_catalog_project(db, dbl, project)
-            self.assertEqual(symbol_table.read_bytes(), original)
-            self.assertFalse(footprint_table.exists())
-            with closing(sqlite3.connect(db)) as conn:
-                self.assertEqual(conn.execute("SELECT symbol FROM resistors").fetchone(), ("Original:R",))
 
     def test_prepare_catalog_and_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:

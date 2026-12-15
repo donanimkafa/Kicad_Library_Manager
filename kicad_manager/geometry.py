@@ -1,7 +1,6 @@
 """KiCad Manager — geometry."""
 
 from functools import lru_cache
-from pathlib import Path
 from uuid import uuid4
 import json
 import re
@@ -9,16 +8,6 @@ import re
 from .common import HOME, digest, need, put, read
 from .library_tables import expand
 from .sexpr import N, ch, drop, one, parse, prop, raw, symtext, v
-
-
-def pinshape(n):
-    if not n:return None
-    rows=[]
-    for u in ch(n,'symbol'):
-        unit='_'.join(u[1].split('_')[-2:])
-        for a in ch(u,'pin'):
-            rows.append((unit,str(v(a,'number')),str(v(a,'name')),str(a[1]),tuple(map(str,one(a,'at')[1:])),str(v(a,'length'))))
-    return sorted(rows) or None
 
 
 def canonical(n,skip=()):
@@ -29,17 +18,6 @@ def canonical(n,skip=()):
 def padshape(n):
     if not n:return None
     return sorted(repr(canonical(a,('uuid','tstamp','net','pinfunction','pintype','remove_unused_layers','keep_end_layers'))) for a in ch(n,'pad')) or None
-
-
-def graphics(n,sym):
-    if not n:return ''
-    if sym:
-        return digest(repr([(u[1].split('_')[-2:],canonical(N(u[2:]),('uuid','tstamp'))) for u in ch(n,'symbol')]))
-    return digest(repr(sorted(repr(canonical(a,('uuid','tstamp','net','pinfunction','pintype'))) for a in ch(n) if a[0].startswith('fp_') or a[0] in ('pad','zone','clearance','solder_mask_margin','solder_paste_margin','solder_paste_ratio','attr'))))
-
-
-def geom(sym,fp):
-    return (pinshape(sym),padshape(fp),graphics(sym,True),graphics(fp,False))
 
 
 def modelpaths(n,base,env):
@@ -111,33 +89,3 @@ def symbol_source(path,name,chain=()):
     changes.append((b.end-1,b.end-1,'\n'+extra+'\n'))
     text=symtext(base,b,name,more=changes)
     return text,parse(text)
-
-
-def model_status(models):
-    if not models:return 'Yok'
-    count=sum(bool(p) for _,p in models)
-    return 'Var' if count==len(models) else 'Kısmi' if count else 'Dosya eksik'
-
-
-def fp_rules(n):
-    # Include board fabrication settings outside the drawing/pad comparison.
-    keys=('clearance','solder_mask_margin','solder_paste_margin','solder_paste_ratio',
-          'zone_connect','thermal_width','thermal_gap','net_tie_pad_groups','attr','zone',
-          'allow_soldermask_bridges','tenting','covering','plugging','capping','filling')
-    return sorted(repr(canonical(x,('uuid','tstamp'))) for x in ch(n or []) if x[0] in keys)
-
-
-def same_models(r,a):
-    if not r.models:return not a.models or all(p for _,p in a.models)
-    if len(r.models)!=len(a.models):return False
-    if [canonical(N(x[2:])) for x in ch(r.fp,'model')]!=[canonical(N(x[2:])) for x in ch(a.node,'model')]:return False
-    for (old,left),(new,right) in zip(r.models,a.models):
-        if not right:return False
-        if left:
-            if left.resolve()!=right.resolve() and digest(left.read_bytes())!=digest(right.read_bytes()):return False
-        elif Path(old).name.casefold()!=Path(new).name.casefold():return False
-    return True
-
-
-def safe_model(p):
-    return p and p.is_file() and p.suffix.lower() in ('.step','.stp','.wrl','.glb','.iges','.igs','.stpz','.stl')

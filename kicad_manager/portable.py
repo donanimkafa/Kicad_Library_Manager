@@ -8,7 +8,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
-import zipfile
+from .archives import archive_target, atomic_zip
 
 from .storage_layout import ASSET_FOLDERS, CENTRAL_DIR, LAYOUT_MARKER, asset_files, asset_prefix, asset_root
 from .catalog_data import registry_snapshot
@@ -142,45 +142,8 @@ def previous_names(db):
     return sorted(n for n in names if re.fullmatch(r'KPY_[\w.-]+',n))
 
 
-def project_portable_table(path,kind,db,dbl,entries=()):
-    key=catalog_key(db);env,_=portable_env(db);owned=managed_entries(db)[kind]
-    dburi=varref(cfgvar(key))+'/ParcaKatalogu.kicad_dbl'
-    original=read(path) if path.exists() else '('+kind+'_lib_table\n (version 7)\n)\n'
-    if kind=='sym':
-        nick='KPY_'+key+'_Catalog'
-        for a in ch(parse(original),'lib'):
-            if v(a,'type')=='Database' and expand(v(a,'uri'),env,path.parent).resolve() in (Path(dbl).resolve(),adapter(key)/'ParcaKatalogu.kicad_dbl'):
-                nick=v(a,'name');break
-        owned.append((nick,'Database',dburi))
-        for other in ['KPY_'+key+'_Catalog']+previous_names(db):
-            if other!=nick:owned.append((other,'Database',dburi))
-    aliases={a for a,_,_ in owned}
-    for alias,typ,file in entries:
-        if alias in aliases:continue
-        if typ=='Database':
-            owned.append((alias,typ,dburi));aliases.add(alias);continue
-        standard='KICAD10_SYMBOL_DIR' if kind=='sym' else 'KICAD10_FOOTPRINT_DIR'
-        folder=Path(env[standard])
-        if local(file,folder):
-            uri=varref(standard)+'/'+file.resolve().relative_to(folder.resolve()).as_posix()
-        elif local(file,db.parent):
-            uri=liburi(key,file.resolve().relative_to(db.parent).as_posix())
-        else:
-            # Custom global entries must be installed independently on the other PC.
-            continue
-        owned.append((alias,typ,uri))
-    return table_merge(path,kind,owned,aliases,original)
 
 
-def portable_bind(db,dbl,project):
-    need(installed(db),'Önce Kütüphaneler > KiCad bağlantıları > Bu PC’ye global bağla seçeneğini çalıştırın.')
-    backup=HOME/'backups'/('project_'+stamp());notes=normalize_catalog(db,backup)
-    changes=generated_tables(db)
-    for kind in ('sym','fp'):
-        path=project.parent/(kind+'-lib-table')
-        changes[path]=project_portable_table(path,kind,db,dbl).encode('utf8')
-    apply_files(changes,backup/'tables')
-    return len(notes)
 
 
 def table_merge(path,kind,entries,owned=(),source=None):
@@ -327,8 +290,9 @@ def portable_check(db):
 
 
 def package_catalog(db,output):
-    db=Path(db).resolve();output=Path(output).resolve();key=catalog_key(db)
-    need(all(not local(output,asset_root(db.parent)/kind) for kind in ASSET_FOLDERS),'ZIP için kaynak dosya dizinleri dışında bir konum seçin.')
+    db = Path(db).resolve()
+    output = archive_target(output, [db, *(asset_root(db.parent) / kind for kind in ASSET_FOLDERS)])
+    key = catalog_key(db)
     with tempfile.TemporaryDirectory(prefix='KPY_export_') as temp:
         tmp=Path(temp);base=tmp/CENTRAL_DIR;base.mkdir();copy=base/'parts.sqlite'
         (base/LAYOUT_MARKER).touch()
@@ -351,21 +315,15 @@ def package_catalog(db,output):
                '4. KiCad’i açın. Tercihler > Yolları Yapılandır içinde '+rootvar(key)+' değişkenini kontrol edin.\n'
                '5. Her bilgisayarda ve klasör değiştiğinde bağlantıyı tekrar kurun. Aynı katalog kimliği bu bilgisayarda tek klasöre bağlanır.\n'
                'Proje klasörü için KIPRJMOD kullanılır. Yerel ODBC bağlantısı her bilgisayarda yeniden oluşturulur.\n'
-               'Bu paket bağımsız bir kopyadır. Güncellemeleri taşımak için yeni ZIP oluşturun. GitHub sekmesi katalogla birlikte yönetilen kütüphane dosyalarını da eşitler.\n'
-               'Eski projelerin kendi tabloları global yolları geçersiz kılabilir. Kütüphaneler > KiCad projesine bağla ile güncelleyin.\n'
+               'Bu paket bağımsız bir kopyadır. Güncellemeleri taşımak için yeni ZIP oluşturun.\n'
                'Yeni projelerde KPY_'+key+'_Catalog adını kullanın. Eski adlar aynı veritabanına yönlendirilir.\n'
                'Ayrıca kurulu olması gereken kütüphaneler • '+(', '.join(external) or 'Yok')+'\n\n'+'\n'.join(notes))
         put(tmp/'KURULUM.txt',guide)
-        with tempfile.NamedTemporaryFile(dir=output.parent,suffix='.zip',delete=False) as f:archive=Path(f.name)
-        try:
-            with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:
-                z.write(LAUNCHER_PATH, LAUNCHER_PATH.name)
-                z.write(tmp / 'KURULUM.txt', 'KURULUM.txt')
-                for module_path in sorted(PACKAGE_DIR.glob('*.py')):
-                    z.write(module_path, module_path.relative_to(APP_DIR).as_posix())
-                for p in base.rglob('*'):
-                    if p.is_file():z.write(p,p.relative_to(tmp).as_posix())
-            with zipfile.ZipFile(archive) as z:need(z.testzip() is None,'ZIP doğrulanamadı.')
-            archive.replace(output)
-        finally:archive.unlink(missing_ok=True)
+        with atomic_zip(output) as z:
+            z.write(LAUNCHER_PATH, LAUNCHER_PATH.name)
+            z.write(tmp / 'KURULUM.txt', 'KURULUM.txt')
+            for module_path in sorted(PACKAGE_DIR.glob('*.py')):
+                z.write(module_path, module_path.relative_to(APP_DIR).as_posix())
+            for p in base.rglob('*'):
+                if p.is_file():z.write(p,p.relative_to(tmp).as_posix())
     return notes

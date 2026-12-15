@@ -16,7 +16,7 @@ from .common import HOME, apply_files, digest, kid, kicad_share, need, stamp
 from .catalog_data import catalog_asset_reference, ipn_token, register_global_sources
 from .library_tables import expand, global_tables
 from .catalog_paths import portable_env, catalog_key, installed, liburi
-from .kicad_assets import asset_source_path, find_asset_library, footprint_model, project_board_footprint
+from .kicad_assets import asset_source_path, find_asset_library, footprint_model
 from .sexpr import sexpr_children
 
 
@@ -82,30 +82,6 @@ def flatten_catalog_assets(root):
                     file.unlink()
             if not any(previous.iterdir()):
                 previous.rmdir()
-
-
-@lru_cache(maxsize=8)
-def embedded_schematic_symbols(schematic, modified):
-    source = schematic.read_text(encoding="utf-8-sig")
-    for node in sexpr_children(source):
-        if re.match(r"\(lib_symbols\b", node):
-            return {
-                match[1]: symbol for symbol in sexpr_children(node)
-                if (match := re.match(r'\(symbol\s+"([^"]+)"', symbol))
-            }
-    return {}
-
-
-def embedded_symbol_library(schematic, reference):
-    if schematic is None or not schematic.is_file():
-        return None
-    embedded = embedded_schematic_symbols(schematic, schematic.stat().st_mtime_ns).get(reference)
-    if not embedded:
-        return None
-    name = reference.partition(":")[2]
-    symbol = re.sub(r'^(\(symbol\s+)"[^"]+"', lambda m: m[1] + json.dumps(name, ensure_ascii=False),
-                    embedded, count=1)
-    return f'(kicad_symbol_lib (version 20251024) (generator "kicad_parca_yoneticisi")\n{symbol}\n)\n'
 
 
 CATEGORY_SYMBOL_HEADER = '(kicad_symbol_lib (version 20251024) (generator "kicad_category_catalog")'
@@ -188,13 +164,8 @@ def add_category_symbol(folder, category, name, source):
         return target, stored_name
 
 
-def collect_category_symbol(destination, category, reference, schematic, library):
+def collect_category_symbol(destination, category, reference, library):
     alias, _, name = reference.partition(":")
-    embedded = embedded_symbol_library(schematic, reference)
-    if embedded:
-        stored = add_category_symbol(destination, category, name, symbol_nodes(embedded))
-        if stored:
-            return stored
     legacy_name = ipn_token(alias + "-" + name)[:100]
     for path in (destination / f"{legacy_name}.kicad_sym", destination / f"{alias}.kicad_sym", library):
         if path is not None and path.is_file() and path.suffix.lower() == ".kicad_sym":
@@ -215,7 +186,7 @@ def populate_category_symbols(database):
     for category, reference in rows:
         if re.fullmatch(r"[^:/\\]+:[^:/\\]+", reference):
             library = find_asset_library(reference.partition(":")[0], "symbols", None, standard)
-            collect_category_symbol(folder, category, reference, None, library)
+            collect_category_symbol(folder, category, reference, library)
     marker.touch()
 
 
@@ -278,8 +249,7 @@ def existing_catalog_model_links(content, database, model, sources, destination=
     return source.encode("utf-8")
 
 
-def collect_catalog_assets(database, part, schematic=None, refs=(), connection=None, *, destination=None):
-    project = schematic.parent if schematic else None
+def collect_catalog_assets(database, part, connection=None, *, destination=None):
     standard = kicad_share()
     destination = destination or asset_root(database.parent)
     missing = set()
@@ -309,8 +279,8 @@ def collect_catalog_assets(database, part, schematic=None, refs=(), connection=N
         managed = connection.execute(
             "SELECT filename FROM catalog_libraries WHERE alias = ? AND kind = ?", (alias, kind)
         ).fetchone() if connection is not None else None
-        library = destination / kind / managed[0] if managed else find_asset_library(alias, kind, project, standard)
-        if connection is not None and not managed and schematic is None and library and library.exists():
+        library = destination / kind / managed[0] if managed else find_asset_library(alias, kind, None, standard)
+        if connection is not None and not managed and library and library.exists():
             table, suffix, variable = (("sym", ".kicad_sym", "KICAD10_SYMBOL_DIR") if key == "symbol"
                                        else ("fp", ".pretty", "KICAD10_FOOTPRINT_DIR"))
             stock = Path(os.environ.get(variable) or standard / kind)
@@ -333,7 +303,7 @@ def collect_catalog_assets(database, part, schematic=None, refs=(), connection=N
                 if name not in read_symbol_nodes(library, library.stat().st_mtime_ns):
                     missing.add(key)
                 continue
-            stored = collect_category_symbol(destination / kind, part["category"], reference, schematic, library)
+            stored = collect_category_symbol(destination / kind, part["category"], reference, library)
             if not stored:
                 missing.add(key)
             elif connection is not None:
@@ -343,17 +313,15 @@ def collect_catalog_assets(database, part, schematic=None, refs=(), connection=N
             if footprint is not None and footprint.is_file():
                 content = footprint.read_bytes()
             else:
-                content = project_board_footprint(schematic, reference, refs)
-                if not content:
-                    missing.add(key)
-                    continue
+                missing.add(key)
+                continue
             footprint_folder = library if managed else destination / kind / f"{category_asset_stem(part['category'])}.pretty"
             footprint_content, footprint_name = content, name
             model_paths = footprint_model_references(content)
     resolved = {}
     if not direct[1] and not (linked and part['model_3d']==linked[2] and str(linked[2]).startswith('$')):
         part["model_3d"] = resolve_catalog_model(
-            database, project, standard, part["model_3d"], model_paths, missing, resolved, destination=destination
+            database, None, standard, part["model_3d"], model_paths, missing, resolved, destination=destination
         )
     if footprint_content is not None:
         if connection is not None:

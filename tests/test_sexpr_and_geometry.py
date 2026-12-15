@@ -87,10 +87,7 @@ class TestGeometry(unittest.TestCase):
     def test_padshape_ignores_uuid(self):
         fp1 = sexpr.parse(SAMPLE_FOOTPRINT)
         fp2 = sexpr.parse(SAMPLE_FOOTPRINT.replace("aaa-111", "zzz-999"))
-        g1 = geometry.geom(None, fp1)
-        g2 = geometry.geom(None, fp2)
-        self.assertEqual(g1[1], g2[1])
-        self.assertEqual(g1[3], g2[3])
+        self.assertEqual(geometry.padshape(fp1), geometry.padshape(fp2))
 
 
 if __name__ == "__main__":

@@ -125,29 +125,7 @@ def remember_part_sources(connection, ipn, original, mapped):
         connection.execute("INSERT OR REPLACE INTO catalog_part_sources VALUES (?, ?, ?)", (ipn, *refs))
 
 
-IMPORT_FIELDS = {
-    "mpn": ("mpn", "manufacturerpartnumber", "manufacturerpartno"),
-    "lcsc": ("lcsc", "lcscpart", "lcscpartnumber", "lcsccode"),
-    "mouser": ("mouser", "mouserpartnumber", "mousercode"),
-    "digikey": ("digikey", "digikeypartnumber", "digikeycode"),
-    "part_code": ("partcode",),
-    "model_3d": ("3dmodel", "3bmodel"),
-}
-
-MAKER_ALIASES = ("manufacturer", "mfr", "brand", "maker")
-
-TECH_ALIASES = {
-    "voltage": ("voltage", "ratedvoltage", "voltagerating"),
-    "tolerance": ("tolerance", "tol"),
-    "power": ("power", "ratedpower"),
-    "dielectric": ("dielectric",),
-    "tcr": ("tcr",),
-    "pins": ("pins",),
-    "pitch": ("pitch",),
-    "locking": ("locking",),
-}
-
-TECH = tuple(TECH_ALIASES)
+TECH = ("voltage", "tolerance", "power", "dielectric", "tcr", "pins", "pitch", "locking")
 
 
 def ensure_manufacturer_table(connection):
@@ -170,6 +148,9 @@ def set_manufacturer(connection, ipn, maker):
 
 
 def registry_snapshot(database):
+    from .native_parts import is_native, native_snapshot
+    if is_native(database):
+        return native_snapshot(database)
     with closing(sqlite3.connect(database)) as c:
         c.row_factory=sqlite3.Row
         ident=c.execute('SELECT id FROM catalog_identity').fetchone()
@@ -177,10 +158,16 @@ def registry_snapshot(database):
         parts={a['id']:dict(a) for a in c.execute('SELECT * FROM resistors')}
         libs={a['alias']:(a['kind'],a['filename']) for a in c.execute('SELECT * FROM catalog_libraries')}
         cats=[a[0] for a in c.execute('SELECT name FROM categories ORDER BY name COLLATE NOCASE')]
+        templates = {}
+        if any(row[1] == "template" for row in c.execute("PRAGMA table_info(categories)")):
+            templates = {name.casefold(): template for name, template in c.execute("SELECT name,template FROM categories")}
         src={a[0]:(a[1],a[2]) for a in c.execute('SELECT * FROM catalog_part_sources')}
         names={a[0]:a[1] for a in c.execute("SELECT id,manufacturer FROM kpm_manufacturers")} if c.execute("SELECT 1 FROM sqlite_master WHERE name='kpm_manufacturers'").fetchone() else {}
     for k,p in parts.items():
         p['maker']=names.get(k,'')
+        p['template'] = templates.get((p['category'] or '').casefold())
+        if (p.get('footprint') or '').startswith('KPY_') and k in src:
+            p['original_footprint'] = src[k][1]
         try: p.update({a:b for a,b in json.loads(p.get('technical_data') or '{}').items() if a in TECH})
         except (ValueError,AttributeError): pass
     return NS(cat=cat,parts=parts,libs=libs,cats=cats,src=src)

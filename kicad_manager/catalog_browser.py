@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
+from tkinter import messagebox
 import tkinter as tk
 from tkinter import ttk
 
@@ -11,7 +13,11 @@ from .common import kicad_share
 from .kicad_assets import find_asset_library
 from .previews import render_footprint_3d, render_library_entry
 from .storage_layout import asset_root
-from .part_list import PartList
+from .part_list import CatalogList
+from .favorites import Favorites
+import sqlite3
+from .equivalents import demo_parts, suggest
+from .native_parts import is_native, native_asset
 from .preview_viewer import PreviewImage, PreviewViewer
 
 
@@ -32,10 +38,40 @@ def card(parent):
     return tk.Frame(parent, bg="white", highlightbackground=LINE, highlightthickness=1)
 
 
+def combined_snapshot(sources):
+    parts, categories, errors, loaded = {}, set(), [], []
+    for database, name, archived in sources:
+        try:
+            if not database.exists():
+                raise FileNotFoundError(database)
+            snapshot = registry_snapshot(database)
+            source_parts = {}
+            for key, part in snapshot.parts.items():
+                if not all(field in part for field in ("category", "maker", "mpn", "resistance", "symbol",
+                                                       "footprint", "model_3d", "description", "lcsc", "mouser", "digikey")):
+                    raise ValueError("Katalog alanları eksik")
+                source_parts[database, key] = dict(part, source=database, library=name, archived=archived,
+                                                   aliases=snapshot.libs)
+            categories.update(p["category"] or "" for p in source_parts.values())
+            parts.update(source_parts)
+            loaded.append(name)
+        except Exception as error:
+            errors.append(f"{name} · {error}")
+    return SimpleNamespace(parts=parts, cats=sorted(categories, key=str.casefold), libs={},
+                           sources=loaded, errors=errors)
+
+
 class CatalogBrowser(tk.Frame):
-    def __init__(self, parent, database, edit, add, import_project, supplier, usage):
+    def __init__(self, parent, database, edit, add, supplier, *, sources=None):
         super().__init__(parent, bg=PAPER)
         self.database, self.edit, self.supplier = database, edit, supplier
+        self.sources = sources
+        self.favorites = Favorites()
+        self.only_favorites = False
+        self.scan_timer = None
+        self.scan = None
+        if sources:
+            self.snap = combined_snapshot([])
         self.worker = ThreadPoolExecutor(max_workers=2)
         self.timer = None
         self.jobs = {}
@@ -54,15 +90,20 @@ class CatalogBrowser(tk.Frame):
                 banner.create_oval(x+103, y-22, x+107, y-18, outline="#519087", tags="traces")
             banner.tag_lower("traces")
             banner.coords(actions_id, event.width-18, event.height/2)
-        banner.create_text(20, 37, anchor="w", text="Parça Kataloğu", fill="white", font=("Segoe UI", 24, "bold"))
+        banner.create_text(20, 37, anchor="w", text="Tüm Parçalar" if sources else "Parça Kataloğu", fill="white", font=("Segoe UI", 24, "bold"))
         self.summary_id = banner.create_text(22, 72, anchor="w", fill="#b1dbce", font=("Segoe UI", 10))
         self.banner = banner
         header = tk.Frame(banner, bg="#103c40")
         actions_id = banner.create_window(0, 0, anchor="e", window=header)
         banner.bind("<Configure>", draw_banner)
-        ttk.Button(header, text="＋  Parça ekle", style="Accent.TButton",
-                   command=lambda: add(self.category.get() if self.category.current() > 0 else None)).pack(side="right")
-        ttk.Button(header, text="İçe aktar", command=import_project).pack(side="right", padx=8)
+        if sources:
+            self.refresh_button = ttk.Button(header, text="Yenile", style="Accent.TButton", command=self.scan_sources)
+            self.refresh_button.pack(side="right")
+            self.warning = ttk.Button(header, command=lambda: messagebox.showwarning(
+                "Okunamayan kütüphaneler", "\n".join(self.snap.errors), parent=self.winfo_toplevel()))
+        else:
+            ttk.Button(header, text="＋  Parça ekle", style="Accent.TButton",
+                       command=lambda: add(self.category.get() if self.category.current() > 0 else None)).pack(side="right")
 
         panels = tk.PanedWindow(self, orient="horizontal", bg=PAPER, bd=0, sashwidth=9)
         panels.pack(fill="both", expand=True)
@@ -82,6 +123,11 @@ class CatalogBrowser(tk.Frame):
         icon.create_oval(2, 2, 13, 13, outline=MUTED, width=2)
         icon.create_line(12, 12, 18, 18, fill=MUTED, width=2)
         entry = tk.Entry(search, textvariable=self.query, bg="#f1f5f3", fg=INK, relief="flat", font=("Segoe UI", 11))
+        self.entry = entry
+        self.favorite_filter = tk.Button(search, text="☆ Favoriler", command=self.toggle_filter,
+                                         bg="#f1f5f3", fg=TEAL, relief="flat", bd=0, cursor="hand2")
+        self.favorite_filter.pack(side="right")
+        entry.configure(width=6)
         entry.pack(side="left", fill="x", expand=True)
         hint = label(entry, "MPN, IPN veya değer ara…", color=MUTED)
         hint.configure(bg="#f1f5f3", cursor="xterm")
@@ -95,6 +141,11 @@ class CatalogBrowser(tk.Frame):
         for col, box in enumerate((self.category, self.maker), 1):
             box.grid(row=1, column=col-1, sticky="ew", padx=(0, 4))
             box.bind("<<ComboboxSelected>>", self.filter)
+        if sources:
+            self.library = ttk.Combobox(filters, state="readonly", width=12, values=("Tüm kütüphaneler",))
+            self.library.current(0)
+            self.library.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+            self.library.bind("<<ComboboxSelected>>", self.filter)
         chips = tk.Frame(left, bg="white")
         chips.pack(fill="x", padx=10, pady=(0, 10))
         self.scope = "Tümü"
@@ -109,7 +160,10 @@ class CatalogBrowser(tk.Frame):
         self.count.pack(side="bottom", anchor="w", padx=12, pady=5)
         grid = tk.Frame(left, bg="white")
         grid.pack(fill="both", expand=True)
-        self.table = PartList(grid, self.inspect, self.open_part, self.sort)
+        self.table = CatalogList(grid, self.inspect, self.open_part, self.sort, self.context_menu, self.toggle_star)
+        self.table.canvas.bind("<Control-c>", lambda _: self.copy_selection())
+        self.table.canvas.bind("<Control-d>", lambda _: self.change_favorites())
+        self.popup = tk.Menu(self, tearoff=False)
         self.table.pack(fill="both", expand=True)
         self.empty = tk.Frame(grid, bg="white")
         sketch = tk.Canvas(self.empty, width=108, height=78, bg="white", highlightthickness=0)
@@ -128,23 +182,43 @@ class CatalogBrowser(tk.Frame):
         self.empty_note = label(self.empty, color=MUTED, size=10, wraplength=230, justify="center")
         self.empty_note.pack()
 
+        self.demo_button = ttk.Button(self.empty, text="Muadil demosunu dene", command=self.demo)
         self.title = label(right, size=19, bold=True, wraplength=295, justify="left")
         self.title.pack(fill="x", padx=14, pady=(14, 0))
         self.subtitle = label(right, color=MUTED)
         self.subtitle.pack(fill="x", padx=14, pady=(0, 10))
         footer = tk.Frame(right, bg="white")
         footer.pack(side="bottom", fill="x", padx=12, pady=10)
-        footer.columnconfigure((0, 1), weight=1, uniform="action")
+        footer.columnconfigure(0, weight=1, uniform="action")
         self.edit_button = ttk.Button(footer, text="Düzenle", style="Accent.TButton", command=self.open_part)
         self.edit_button.grid(row=0, column=0, sticky="ew", padx=(0, 4))
-        self.usage_button = ttk.Button(footer, text="Nerede kullanılıyor?", command=lambda: usage(self.current))
-        self.usage_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        self.match_button = ttk.Button(footer, text="Muadil bul", command=self.show_matches)
+        self.match_button.grid(row=0, column=1, sticky="ew")
         self.detail = tk.Frame(right, bg="white")
         self.detail.pack(fill="both", expand=True, padx=12)
         self.query.trace_add("write", self.filter)
 
-    def reload(self):
-        self.snap = registry_snapshot(self.database)
+    def scan_sources(self):
+        if self.scan is not None:
+            return
+        sources = self.sources()
+        self.refresh_button.state(["disabled"])
+        self.edit_button.state(["disabled"])
+        self.banner.itemconfigure(self.summary_id, text="Kütüphaneler taranıyor…")
+        self.scan = self.worker.submit(combined_snapshot, sources)
+        self.scan_timer = self.after(40, self.finish_scan)
+
+    def finish_scan(self):
+        if not self.scan.done():
+            self.scan_timer = self.after(40, self.finish_scan)
+            return
+        job, self.scan, self.scan_timer = self.scan, None, None
+        self.refresh_button.state(["!disabled"])
+        self.reload(job.result())
+
+    def reload(self, snapshot=None):
+        self.favorites.reload()
+        self.snap = registry_snapshot(self.database) if snapshot is None else snapshot
         if self.snap.parts and str(self.inspector) not in map(str, self.panels.panes()):
             self.panels.add(self.inspector, minsize=250, width=520, stretch="never")
         elif not self.snap.parts and str(self.inspector) in map(str, self.panels.panes()):
@@ -156,7 +230,79 @@ class CatalogBrowser(tk.Frame):
             box.configure(values=(first, *values))
             box.current(values.index(previous) + 1 if previous in values else 0)
         self.banner.itemconfigure(self.summary_id, text=f"{len(self.snap.parts)} parça   ·   {len(self.snap.cats)} kategori")
+        if self.sources:
+            names = self.snap.sources
+            previous = self.library.get() if self.library.current() > 0 else None
+            self.library.configure(values=("Tüm kütüphaneler", *names))
+            self.library.current(names.index(previous) + 1 if previous in names else 0)
+            self.banner.itemconfigure(self.summary_id, text=f"{len(self.snap.parts)} parça   ·   {len(names)} kütüphane")
+            self.warning.pack_forget()
+            if self.snap.errors:
+                self.warning.configure(text=f"{len(self.snap.errors)} uyarı")
+                self.warning.pack(side="right", padx=6)
         self.filter()
+
+    def favorite_key(self, key):
+        part = self.snap.parts[key]
+        return self.favorites.key(part.get("source", self.database), part["id"])
+
+    def toggle_filter(self):
+        self.only_favorites = not self.only_favorites
+        self.favorite_filter.configure(text="★ Favoriler" if self.only_favorites else "☆ Favoriler",
+                                       fg="#996008" if self.only_favorites else TEAL)
+        self.filter()
+
+    def toggle_star(self, key):
+        self.change_favorites({key})
+
+    def change_favorites(self, selected=None):
+        keys = self.table.selected if selected is None else selected
+        if keys:
+            try:
+                self.favorites.update([self.favorite_key(key) for key in keys], not keys <= self.table.stars)
+            except (OSError, sqlite3.Error) as error:
+                messagebox.showerror("Favoriler kaydedilemedi", str(error), parent=self.winfo_toplevel())
+            self.filter()
+        return "break"
+
+    def copy_selection(self, fields=("id", "mpn", "resistance", "footprint")):
+        rows = [self.snap.parts[row[0]] for row in self.table.items if row[0] in self.table.selected]
+        if rows:
+            self.clipboard_clear()
+            self.clipboard_append("\n".join("\t".join(str(p.get(k) or "") for k in fields) for p in rows))
+        return "break"
+
+    def context_menu(self, event):
+        menu = self.popup
+        menu.delete(0, "end")
+        selected = self.table.selected
+        if len(selected) == 1:
+            if not self.snap.parts[self.current].get("archived") and self.scan is None:
+                menu.add_command(label="Düzenle", command=self.open_part)
+            menu.add_command(label="Muadil bul", command=self.show_matches)
+            menu.add_separator()
+        action = "Favorilerden çıkar" if selected <= self.table.stars else "Favorilere ekle"
+        menu.add_command(label=f"{action} ({len(selected)})", accelerator="Ctrl+D", command=self.change_favorites)
+        menu.add_command(label="Satırları kopyala", accelerator="Ctrl+C", command=self.copy_selection)
+        for field, text in (("id", "IPN"), ("mpn", "MPN"), ("footprint", "Footprint")):
+            menu.add_command(label=f"{text} kopyala", command=lambda k=field: self.copy_selection((k,)))
+        menu.add_separator()
+        menu.add_command(label="Tümünü seç", accelerator="Ctrl+A", command=self.table.select_all)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def focus_search(self):
+        self.scope = "Tümü"
+        if self.only_favorites:
+            self.toggle_filter()
+        for box in (self.category, self.maker, getattr(self, "library", None)):
+            if box is not None and box.cget("values"):
+                box.current(0)
+        self.filter()
+        self.entry.focus_set()
+        self.entry.selection_range(0, "end")
 
     def sort(self, key):
         self.descending = self.sort_key == key and not self.descending
@@ -169,15 +315,24 @@ class CatalogBrowser(tk.Frame):
 
     def filter(self, *_):
         terms = self.query.get().casefold().split()
+        library = self.library.get() if self.sources and self.library.current() > 0 else None
+        category = self.category.get() if self.category.current() > 0 else None
+        maker = self.maker.get() if self.maker.current() > 0 else None
         rows = []
         totals = dict.fromkeys(self.chips, 0)
+        self.table.stars = ({key for key in self.snap.parts if self.favorite_key(key) in self.favorites.keys}
+                            if self.favorites.keys else set())
         for ipn, p in self.snap.parts.items():
-            if self.category.current() > 0 and p["category"] != self.category.get():
+            if self.only_favorites and ipn not in self.table.stars:
                 continue
-            if self.maker.current() > 0 and p["maker"] != self.maker.get():
+            if library and p["library"] != library:
+                continue
+            if category and p["category"] != category:
+                continue
+            if maker and p["maker"] != maker:
                 continue
             hay = " ".join(str(p.get(k) or "") for k in ("id", "mpn", "resistance", "maker", "description",
-                           "category", "part_code", "lcsc", "mouser", "digikey", "footprint")).casefold()
+                           "category", "library", "symbol", "part_code", "lcsc", "mouser", "digikey", "footprint")).casefold()
             if all(term in hay for term in terms):
                 state = next((s for k, s in (("symbol", "Sembol eksik"), ("footprint", "Footprint eksik"),
                                              ("model_3d", "3B eksik")) if not p[k]), "Tanımlı")
@@ -185,43 +340,123 @@ class CatalogBrowser(tk.Frame):
                 totals["Tümü"] += 1
                 totals[scope] += 1
                 if self.scope in ("Tümü", scope):
-                    rows.append((ipn, p["mpn"] or p["resistance"] or "—", p["category"], state,
-                                 p["description"] or p["maker"] or ipn))
+                    summary = p.get("library") or p["description"] or p["maker"] or p["id"]
+                    rows.append((ipn, p["mpn"] or p["resistance"] or p["id"], p["category"], state, summary))
         for title, control in self.chips.items():
             control.configure(text=f"{title} ({totals[title]})",
                               bg=TEAL if self.scope == title else "#edf3f6",
                               fg="white" if self.scope == title else INK)
         keys = ("id", "name", "category", "status")
-        rows.sort(key=lambda r: str(r[keys.index(self.sort_key)]).casefold(), reverse=self.descending)
+        column = keys.index(self.sort_key)
+        rows.sort(key=lambda r: str(self.snap.parts[r[0]]["id"] if column == 0 else r[column]).casefold(),
+                  reverse=self.descending)
         self.table.set_rows(rows, self.current, (self.sort_key, self.descending))
         self.count.configure(text=f"{len(rows)} / {len(self.snap.parts)} parça" if rows or self.snap.parts else "Katalogda henüz parça yok")
+        self.demo_button.pack_forget()
+        if not self.snap.parts:
+            self.demo_button.pack(pady=8)
         if rows:
             self.empty.place_forget()
         else:
             self.empty_heading.configure(text="Sonuç bulunamadı" if self.snap.parts else "Kataloğunuz boş")
             self.empty_note.configure(text="Aramayı veya seçili filtreleri değiştirin." if self.snap.parts else
-                                      "İlk parçanızı ekleyin veya bir KiCad projesinden içe aktarın.")
+                                      "İlk parçanızı ekleyin.")
+            if self.only_favorites:
+                self.empty_heading.configure(text="Favori bulunamadı")
+                self.empty_note.configure(text="Favoriler filtresini kapatıp satırdaki yıldızı seçin.")
+            if self.sources and not self.snap.parts:
+                self.empty_heading.configure(text="Parça bulunamadı")
+                self.empty_note.configure(text="Kütüphanelerinizi kontrol edin ve listeyi yenileyin.")
             self.empty.place(relx=.5, rely=.45, anchor="center")
         self.inspect(rows[self.table.index][0] if rows else None, force=True)
 
     def open_part(self, _event=None):
-        if self.current:
-            self.edit(self.snap.parts[self.current]["category"], self.current)
+        if self.current and self.scan is None and len(self.table.selected) == 1:
+            part = self.snap.parts[self.current]
+            if self.sources:
+                if not part["archived"]:
+                    self.edit(part)
+            else:
+                self.edit(part["category"], self.current)
+
+    def demo(self):
+        self.match_panel(self, demo_parts(), "R-REF", demo=True)
+
+    def show_matches(self):
+        if self.current is not None:
+            self.match_panel(self.inspector, self.snap.parts, self.current)
+
+    def match_panel(self, parent, parts, key, demo=False):
+        if getattr(self, "match_view", None) is not None and self.match_view.winfo_exists():
+            self.match_view.destroy()
+        matches, note = suggest(parts, key)
+        base = parts[key]
+        panel = tk.Frame(parent, bg="white", padx=10, pady=8)
+        self.match_view = panel
+        panel.place(relwidth=1, relheight=1)
+        bar = tk.Frame(panel, bg="white")
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Geri", command=panel.destroy).pack(side="right")
+        label(bar, "Muadil demosu" if demo else "Muadil adayları", bold=True, size=12).pack(side="left")
+        text = tk.Text(panel, wrap="word", bg="white", fg=INK, bd=0, padx=5, pady=6,
+                       font=("Segoe UI", 10), cursor="arrow", width=1, height=1)
+        scroll = ttk.Scrollbar(panel, command=text.yview)
+        scroll.pack(side="right", fill="y")
+        text.configure(yscrollcommand=scroll.set)
+        text.pack(fill="both", expand=True)
+        text.tag_configure("strong", font=("Segoe UI", 10, "bold"), foreground=TEAL, spacing1=7)
+        text.tag_configure("warning", foreground="#84521d", spacing1=4)
+        text.tag_configure("muted", foreground=MUTED)
+        def line(value, style=""):
+            text.insert("end", value + "\n", style)
+        if demo:
+            line("Örnek veriler · Kütüphaneye kayıt yapılmaz.", "muted")
+        else:
+            line("Tüm kütüphaneler" if self.sources else "Seçili kütüphane · Daha geniş arama için Tüm Parçalar sekmesini kullanın.", "muted")
+        line(f'{base.get("mpn") or base["id"]}  ·  {base.get("resistance") or "—"}', "strong")
+        line(base.get("original_footprint") or base.get("footprint") or "Footprint yok")
+        line("Ön eleme sonucudur. Pin dizilimini, fiziksel ölçüleri ve çalışma koşullarını veri sayfasından doğrulayın.", "warning")
+        if note:
+            line(note, "muted")
+        for match in matches:
+            part = parts[match.key]
+            line(f'{part.get("mpn") or part["id"]}  ·  {part["resistance"]}', "strong")
+            line("  ·  ".join(str(v) for v in (part.get("library"), part.get("maker"), part["id"]) if v), "muted")
+            for comparison in match.comparisons:
+                line(comparison)
+            if match.missing:
+                line("Kontrol gerekli  ·  " + ", ".join(match.missing), "warning")
+        if demo:
+            line("Elenen örnekler", "strong")
+            line("R-C  ·  %5 tolerans, %1 gereksinimini karşılamıyor.")
+            line("R-D  ·  0805 footprint, 0603 ile eşleşmiyor.")
+        text.configure(state="disabled")
+        return panel
 
     def inspect(self, ipn, force=False):
-        if ipn == self.current and not force:
+        if self.snap.parts:
+            self.count.configure(text=f"{len(self.table.items)} / {len(self.snap.parts)} parça   ·   {len(self.table.selected)} seçili")
+        if ipn == self.current and not force and len(self.table.selected) == 1 and not self.edit_button.instate(["disabled"]):
             return
         self.cancel_previews()
+        if getattr(self, "match_view", None) is not None and self.match_view.winfo_exists():
+            self.match_view.destroy()
         self.current = ipn
         for child in self.detail.winfo_children():
             child.destroy()
         p = self.snap.parts.get(ipn)
-        self.edit_button.state(["!disabled" if p else "disabled"])
-        self.usage_button.state(["!disabled" if p else "disabled"])
-        self.title.configure(text=(p["mpn"] or p["resistance"] or ipn) if p else "Parça ayrıntıları")
+        self.match_button.state(["!disabled" if p else "disabled"])
+        archived = bool(p and p.get("archived"))
+        self.edit_button.state(["!disabled" if p and not archived and self.scan is None and len(self.table.selected) == 1 else "disabled"])
+        if self.sources:
+            self.edit_button.configure(text="Arşivde · Salt okunur" if archived else "Kaynağında düzenle")
+        self.title.configure(text=(p["mpn"] or p["resistance"] or p["id"]) if p else "Parça ayrıntıları")
         self.subtitle.configure(text=(p["maker"] or p["category"]) if p else "Listeden bir parça seçin.")
         if not p:
             return
+        database = p.get("source", self.database)
+        if self.sources:
+            self.subtitle.configure(text=p["library"] + "   ·   " + (p["maker"] or p["category"]))
         tabs = tk.Frame(self.detail, bg="white")
         tabs.pack(fill="x")
         general_page = tk.Frame(self.detail, bg="white")
@@ -245,7 +480,8 @@ class CatalogBrowser(tk.Frame):
         show(general_page)
         tk.Button(tabs, text="Alternatifler", relief="flat", bd=0, bg="white", fg=MUTED,
                   font=("Segoe UI", 10, "bold"), padx=8, pady=5,
-                  command=lambda: AlternativesDialog(self.winfo_toplevel(), self.database, ipn)).pack(side="left")
+                  state="disabled" if archived else "normal",
+                  command=lambda: AlternativesDialog(self.winfo_toplevel(), database, p["id"])).pack(side="left")
         canvas = tk.Canvas(general_page, bg="white", highlightthickness=0, width=1, height=1)
         scroll = ttk.Scrollbar(general_page, command=canvas.yview)
         scroll.pack(side="right", fill="y")
@@ -290,7 +526,7 @@ class CatalogBrowser(tk.Frame):
         metadata.columnconfigure((0, 1), weight=1, uniform="meta")
         footprint_name = (p["footprint"] or "").split(":")[-1]
         metadata_values = []
-        for col, (name, value) in enumerate((("IPN", ipn), ("Footprint", footprint_name or "—"))):
+        for col, (name, value) in enumerate((("IPN", p["id"]), ("Footprint", footprint_name or "—"))):
             cell = tk.Frame(metadata, bg="white")
             cell.grid(row=0, column=col, sticky="nsew", padx=4)
             label(cell, name, color=MUTED, size=9).pack(anchor="w")
@@ -324,26 +560,31 @@ class CatalogBrowser(tk.Frame):
         def start_previews():
             for field in self.tiles:
                 if p[field]:
-                    self.jobs[field] = self.worker.submit(self.preview, field, p, self.snap.libs)
+                    self.jobs[field] = self.worker.submit(self.preview, field, p, p.get("aliases", self.snap.libs))
             self.poll_previews()
         self.timer = self.after(350, start_previews)
 
     def preview(self, field, part, libraries):
+        database = part.get("source", self.database)
         kind = "symbols" if field == "symbol" else "footprints"
         ref = part["symbol" if field == "symbol" else "footprint"]
         alias, _, name = ref.partition(":")
         if not alias or not name or Path(name).name != name:
             return None
-        if alias in libraries:
+        local_library = native_asset(database, kind, alias) if is_native(database) else None
+        if local_library:
+            library = local_library
+        elif alias in libraries:
             _, filename = libraries[alias]
-            library = asset_root(self.database.parent) / kind / Path(filename).name
+            library = asset_root(database.parent) / kind / Path(filename).name
         else:
             library = find_asset_library(alias, kind, None, kicad_share())
         if not library or not library.exists():
             return None
         entry = f"{library.stem}:{name}"
         if field == "model_3d":
-            return render_footprint_3d(library.parent, entry, part[field], self.database.parent, catalog=True)
+            root = database.parent.parent if is_native(database) else database.parent
+            return render_footprint_3d(library.parent, entry, part[field], root, catalog=True)
         return render_library_entry(library.parent, entry, field, catalog=True)[0]
 
     def show_thumbnail(self, tile, png, field):
@@ -404,6 +645,8 @@ class CatalogBrowser(tk.Frame):
         self.jobs.clear()
 
     def destroy(self):
+        if self.scan_timer is not None:
+            self.after_cancel(self.scan_timer)
         self.cancel_previews()
         self.worker.shutdown(wait=False, cancel_futures=True)
         super().destroy()
