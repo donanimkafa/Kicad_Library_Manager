@@ -1,5 +1,6 @@
 """KiCad Manager — libraries ui."""
 
+from collections import Counter
 from pathlib import Path, PureWindowsPath
 import os
 from tkinter import filedialog
@@ -11,6 +12,7 @@ import sqlite3
 import tkinter as tk
 from .archives import package_native
 from .part_list import LibraryList
+from .project_links import clipboard_tables, connect_project, global_editor_rows
 
 from .catalog_dialogs import CatalogAuditDialog, NewLibraryDialog
 from .portable import install_portable, package_catalog
@@ -19,10 +21,12 @@ from .symbol_library import SymbolLibrary
 from .native_part_ui import PartEditorPanel
 from .native_parts import NativeParts
 from .common import HOME, apply_files, kicad_config_dir
-from .library_tables import library_table
+from .library_tables import global_native_table, global_paths
 
 
 class LibrariesTab(ttk.Frame):
+    kinds = {"": "Tümü", "Şematik": "Şematik", "Footprint": "Footprint", "Katalog": "Database Lib"}
+
     def __init__(self, parent, registry, activate, on_catalog_change=None, native_target=None, *, catalog_key=None, show_editor=None, open_catalog=None):
         super().__init__(parent)
         self.open_catalog = open_catalog
@@ -46,8 +50,20 @@ class LibrariesTab(ttk.Frame):
         self.build_filters(card)
         self.build_actions(card)
         self.table = LibraryList(card, self.show_paths, lambda: self.use(open_catalog=True))
+        self.table.link_action = self.link_global
+        legend = ttk.Frame(card)
+        legend.pack(fill="x", padx=10, pady=3)
+        ttk.Label(legend, text="●  KiCad global", foreground="#13834c").pack(side="left")
+        ttk.Label(legend, text="●  Bağlamak için tıkla", foreground="#bf3030").pack(side="left", padx=14)
+        self.editor_mode = tk.BooleanVar(self, False)
+        ttk.Checkbutton(legend, text="KiCad açık · panoya kopyala", variable=self.editor_mode,
+                        command=self.mode_hint).pack(side="left")
+        self.project_button = ttk.Button(legend, text="Projeye kopyala…", command=self.add_to_project)
+        self.project_button.pack(side="right", padx=(6, 0))
+        ttk.Button(legend, text="Yenile", command=self.refresh_links).pack(side="right")
         self.table.pack(fill="both", expand=True)
         self.empty = tk.Label(self.table.canvas, bg="white", fg="#506578", font=("Segoe UI", 11))
+        self.kind.trace_add("write", self.filter_rows)
         self.query.trace_add("write", self.filter_rows)
         self.refresh()
 
@@ -85,16 +101,29 @@ class LibrariesTab(ttk.Frame):
         banner.bind("<Configure>", resize)
 
     def build_filters(self, card):
-        bar = tk.Frame(card, bg="white", padx=14, pady=12)
-        bar.pack(fill="x")
-        self.kind = ttk.Combobox(bar, state="readonly", width=13,
-                                 values=("Tüm türler", "Katalog", "Şematik", "Footprint"))
+        self.kind = tk.StringVar(self)
+        self.kind_tabs = {}
+        controls = tk.Frame(card, bg="white")
+        controls.pack(fill="x", padx=14, pady=(10, 8))
+        tabs = tk.Frame(controls, bg="white")
+        tabs.pack(side="left", anchor="w")
+        for kind in self.kinds:
+            button = tk.Button(tabs, relief="flat", bd=0, padx=14, pady=7, cursor="hand2",
+                               font=("Segoe UI", 10, "bold"), activebackground="#e5f4ef",
+                               activeforeground="#087e74", highlightthickness=1,
+                               highlightcolor="#087e74", highlightbackground="white",
+                               command=lambda value=kind: self.kind.set(value))
+            button.pack(side="left", padx=(0, 4))
+            button.bind("<Left>", lambda _: self.move_tab(-1))
+            button.bind("<Right>", lambda _: self.move_tab(1))
+            self.kind_tabs[kind] = button
+        bar = tk.Frame(controls, bg="white")
+        bar.pack(fill="x", expand=True, padx=(8, 0))
         self.state_filter = ttk.Combobox(bar, state="readonly", width=13,
                                          values=("Tüm durumlar", "Aktif", "Hazır", "Arşivde"))
-        for box in (self.state_filter, self.kind):
-            box.current(0)
-            box.pack(side="right", padx=(8, 0))
-            box.bind("<<ComboboxSelected>>", self.filter_rows)
+        self.state_filter.current(0)
+        self.state_filter.pack(side="right", padx=(8, 0))
+        self.state_filter.bind("<<ComboboxSelected>>", self.filter_rows)
         search = tk.Frame(bar, bg="#f1f5f3", padx=9, pady=6)
         search.pack(fill="x", expand=True)
         icon = tk.Canvas(search, bg="#f1f5f3", width=23, height=19, highlightthickness=0)
@@ -103,16 +132,25 @@ class LibrariesTab(ttk.Frame):
         icon.create_line(12, 12, 18, 18, fill="#506578", width=2)
         entry = tk.Entry(search, textvariable=self.query, width=8, relief="flat", bg="#f1f5f3",
                          fg="#172c3e", font=("Segoe UI", 11))
-        self.reset_button = tk.Button(search, text="Temizle", command=self.reset_filters, bd=0,
+        self.reset_button = tk.Button(search, text="Temizle", command=self.clear_search, bd=0,
                                       bg="#f1f5f3", fg="#087e74", cursor="hand2")
         entry.pack(side="left", fill="x", expand=True)
         self.hint = tk.Label(entry, text="Kütüphane ara", fg="#506578", bg="#f1f5f3", font=("Segoe UI", 10))
         self.hint.bind("<Button-1>", lambda _: entry.focus_set())
         entry.bind("<FocusIn>", lambda _: self.hint.place_forget())
         entry.bind("<FocusOut>", lambda _: self.update_hint())
-        entry.bind("<Escape>", lambda _: self.reset_filters())
+        entry.bind("<Escape>", lambda _: self.clear_search())
         entry.bind("<Down>", lambda _: self.table.canvas.focus_set())
         entry.bind("<Return>", lambda _: self.use(open_catalog=True) if self.table.selection() else None)
+
+        def resize(event):
+            narrow = event.width < tabs.winfo_reqwidth() + self.state_filter.winfo_reqwidth() + 260
+            side = "top" if narrow else "left"
+            if tabs.pack_info()["side"] != side:
+                tabs.pack_configure(side=side)
+                bar.pack_configure(padx=0 if narrow else (8, 0), pady=(6, 0) if narrow else 0)
+
+        controls.bind("<Configure>", resize)
 
     def build_actions(self, card):
         footer = tk.Frame(card, bg="white")
@@ -128,6 +166,7 @@ class LibrariesTab(ttk.Frame):
             ("Dosya konumlarını göster", lambda: noteview(self, "Dosya konumları", self.paths.get())),
             ("Ana kütüphane klasörünü aç", self.open_storage)))
         self.links = action_menu(bar, "KiCad bağlantıları", (
+            ("Projeye kopyala (${KIPRJMOD})…", self.add_to_project),
             ("Bu PC'ye global bağla", self.setup_portable), ("KiCad yolunu kopyala", self.copy_path)))
         self.archive_button = ttk.Button(bar, text="Arşivle", command=self.archive)
         for control in (self.tools, self.links, self.archive_button):
@@ -141,7 +180,10 @@ class LibrariesTab(ttk.Frame):
     def update_feedback(self, *_):
         hint = "Katalogda açmak için çift tıklayın veya Enter tuşuna basın."
         if not self.table.selection():
-            hint = "Tüm kütüphaneleri görmek için filtreleri temizleyin." if self.rows else ""
+            if self.query.get() or self.state_filter.current():
+                hint = "Arama ve durum filtresini temizleyerek sekmedeki tüm kütüphaneleri görebilirsiniz."
+            else:
+                hint = "Yeni kütüphane menüsünden bir kütüphane oluşturabilirsiniz."
         elif self.rows[self.table.selection()[0]][2] == "Arşivde":
             hint = "Bu kataloğu açmak için önce arşivden çıkarın."
         self.feedback.configure(text=self.status.get() or hint)
@@ -152,20 +194,36 @@ class LibrariesTab(ttk.Frame):
         else:
             self.hint.place(x=0, rely=.5, anchor="w")
 
-    def reset_filters(self):
-        self.kind.current(0)
+    def move_tab(self, delta):
+        kinds = list(self.kinds)
+        kind = kinds[(kinds.index(self.kind.get()) + delta) % len(kinds)]
+        self.kind_tabs[kind].focus_set()
+        self.kind.set(kind)
+        return "break"
+
+    def reset_filters(self, kind=""):
+        self.kind.set(kind)
+        self.clear_search()
+
+    def clear_search(self):
         self.state_filter.current(0)
         self.query.set("")
 
     def filter_rows(self, *_, selected=None):
         self.update_hint()
         query = self.query.get().strip().casefold().replace("ı", "i").replace("̇", "")
-        kind, state = self.kind, self.state_filter
-        visible = {key: row for key, row in self.rows.items()
-                   if (not kind.current() or row[1] == kind.get())
-                   and (not state.current() or row[2] == state.get())
+        kind, state = self.kind.get(), self.state_filter
+        matches = {key: row for key, row in self.rows.items()
+                   if (not state.current() or row[2] == state.get())
                    and query in (row[0] + " " + row[3]).casefold().replace("ı", "i").replace("̇", "")}
-        if query or kind.current() or state.current():
+        counts = Counter(row[1] for row in matches.values())
+        counts[""] = len(matches)
+        for key, button in self.kind_tabs.items():
+            button.configure(text=f"{self.kinds[key]}   {counts[key]}",
+                             bg="#087e74" if key == kind else "white",
+                             fg="white" if key == kind else "#506578")
+        visible = {key: row for key, row in matches.items() if not kind or row[1] == kind}
+        if query or state.current():
             self.reset_button.pack(side="right")
         else:
             self.reset_button.pack_forget()
@@ -176,7 +234,7 @@ class LibrariesTab(ttk.Frame):
         if visible:
             self.empty.place_forget()
         else:
-            text = "Eşleşen kütüphane yok" if self.rows else "İlk kütüphanenizi Yeni kütüphane menüsünden oluşturun."
+            text = "Eşleşen kütüphane yok" if query or state.current() else "Henüz kütüphane yok"
             self.empty.configure(text=text)
             self.empty.place(relx=.5, rely=.5, anchor="center")
         count = str(len(visible)) if len(visible) == len(self.rows) else f"{len(visible)} / {len(self.rows)}"
@@ -203,7 +261,7 @@ class LibrariesTab(ttk.Frame):
             if self.on_catalog_change and (db == self.native_target or key == self.catalog_key):
                 self.on_catalog_change()
 
-        panel = PartEditorPanel(self, db, dbl, restore, supplier=supplier, **options)
+        panel = PartEditorPanel(self, db, dbl, restore, supplier=supplier, registry=self.registry, **options)
         panel.place(x=0, y=0, relwidth=1, relheight=1)
         return panel
 
@@ -253,6 +311,119 @@ class LibrariesTab(ttk.Frame):
         selected = selected or next((k for k,p in self.native_paths.items() if p == self.native_target), None) or self.catalog_key
         self.rows = rows
         self.filter_rows(selected=selected)
+        self.refresh_links()
+
+    def refresh_links(self):
+        paths, notes = global_paths()
+        self.table.linked = {key for key in self.rows if
+                             (self.native_paths[key] if key in self.native_paths else
+                              self.registry.folder(key) / "parts.sqlite") in paths}
+        self.table.draw_rows()
+        if notes:
+            self.status.set(notes[0])
+        elif self.status.get().startswith("KiCad yol değişkeni eksik"):
+            self.status.set("")
+
+    def mode_hint(self):
+        self.status.set("KiCad tablolarına yazılmaz. Kaydı KiCad’de Ctrl+V ile ekleyin." if self.editor_mode.get()
+                        else "Tablolar doğrudan diske yazılır. Bu işlem için KiCad’i kapatın.")
+
+    def add_to_project(self):
+        library = self.selected_native()
+        if not library:
+            self.status.set("Projeye kopyalamak için şematik veya footprint kütüphanesi seçin.")
+            return
+        project = filedialog.askopenfilename(parent=self, title="Kütüphanenin kopyalanacağı projeyi seçin",
+                                             filetypes=[("KiCad projesi", "*.kicad_pro")])
+        if not project:
+            return
+        manual = self.editor_mode.get()
+        try:
+            rows, external = connect_project(project, library, self.native_root, write_tables=not manual)
+        except (OSError, ValueError, IndexError, KeyError) as error:
+            messagebox.showerror("Proje bağlantısı", str(error), parent=self)
+            return
+        if manual:
+            self.editor_links(rows, "Project Specific")
+        else:
+            self.status.set(Path(project).name + " · Proje kopyası hazır. Yollar ${KIPRJMOD} ile tanımlandı.")
+        if external:
+            noteview(self, "Harici bağımlılıklar", "Şu kaynaklar çalışma alanı dışında kaldığı için "
+                     "kopyalanmadı. Hedef bilgisayarda da bulunmaları gerekir.\n\n" + "\n".join(external))
+
+    def editor_links(self, rows, scope):
+        tables = clipboard_tables(rows)
+        if not tables:
+            self.status.set(f"{scope} · Tabloda eksik kayıt yok.")
+            return
+        panel = tk.Toplevel(self)
+        panel.title("Açık KiCad oturumuna ekle")
+        panel.transient(self.winfo_toplevel())
+        body = ttk.Frame(panel, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=scope, font=("Segoe UI", 13, "bold")).pack(anchor="w")
+        ttk.Label(body, wraplength=510, text=(
+            f"KiCad’de Preferences menüsünden aşağıdaki tabloyu açın. {scope} sekmesinde "
+            "tabloya tek tıklayıp Ctrl+V ile yapıştırın. Eklenen satırları kontrol edip OK ile kaydedin."
+            " İki tablo varsa ikinci kayıt grubunu ayrıca kopyalayıp yapıştırın.")).pack(anchor="w", pady=8)
+        info = tk.StringVar(panel)
+
+        def copy(kind):
+            self.clipboard_clear()
+            self.clipboard_append(tables[kind])
+            info.set(("Sembol" if kind == "sym" else "Footprint") + " kayıtları panoda.")
+
+        def finish():
+            panel.destroy()
+            self.refresh_links()
+
+        for kind, title in (("sym", "Manage Symbol Libraries"), ("fp", "Manage Footprint Libraries")):
+            if kind not in tables:
+                continue
+            line = ttk.Frame(body)
+            line.pack(fill="x", pady=4)
+            ttk.Label(line, text=title).pack(side="left")
+            ttk.Button(line, text="Kayıtları kopyala", command=lambda k=kind: copy(k)).pack(side="right")
+        ttk.Label(body, textvariable=info, foreground="#087e74").pack(anchor="w", pady=8)
+        ttk.Button(body, text="Bitti", command=finish).pack(anchor="e")
+        panel.protocol("WM_DELETE_WINDOW", finish)
+        copy(next(iter(tables)))
+        self.status.set("Kayıtlar hazır. KiCad’de yapıştırıp onaylayın.")
+
+    def link_global(self, key):
+        self.refresh_links()
+        repeat = key in self.table.linked
+        if repeat and not (self.editor_mode.get() and key in self.native_paths):
+            self.status.set("Bu kütüphane KiCad global tablosunda zaten tanımlı.")
+            return
+        if self.rows[key][2] == "Arşivde":
+            self.status.set("Önce kataloğu arşivden çıkarın.")
+            return
+        try:
+            if self.editor_mode.get():
+                if key in self.native_paths:
+                    if repeat and not messagebox.askyesno(
+                            "Kayıt zaten diskte", "Bu kütüphane açık KiCad tablosunda görünmüyorsa kaydı "
+                            "panoya yeniden alabilirsiniz. Görünüyorsa ikinci kez yapıştırmayın. Kopyalansın mı?",
+                            parent=self):
+                        return
+                    rows = global_editor_rows(self.native_paths[key], repeat_native=repeat)
+                else:
+                    database, dbl = self.registry.open(key)
+                    rows = global_editor_rows(dbl, database)
+                self.editor_links(rows, "Global")
+                return
+            if key in self.native_paths:
+                self.bind_native(self.native_paths[key], kicad_config_dir())
+            else:
+                install_portable(*self.registry.open(key))
+            self.refresh_links()
+            if key in self.table.linked:
+                self.status.set("Global kayıt diskte doğrulandı.")
+            else:
+                self.status.set("Bağlantı doğrulanamadı. KiCad global tablosunda devre dışı kayıtları kontrol edin.")
+        except Exception as error:
+            messagebox.showerror("Global bağlantı", str(error), parent=self)
 
     def show_paths(self, _event=None):
         key = next(iter(self.table.selection()), None)
@@ -266,6 +437,7 @@ class LibrariesTab(ttk.Frame):
                                       command=self.restore if archived else self.archive)
         self.archive_button.state(["disabled"] if not key or native or key == self.catalog_key else ["!disabled"])
         self.activate_button.state(["disabled"] if not key or archived else ["!disabled"])
+        self.project_button.state(["!disabled"] if native else ["disabled"])
         for control in (self.tools, self.links):
             control.state(["!disabled"] if key else ["disabled"])
         if native:
@@ -298,11 +470,11 @@ class LibrariesTab(ttk.Frame):
     def bind_native(self, library, folder):
         kind = "sym" if library.is_file() else "fp"
         table = folder / (kind + "-lib-table")
-        text = library_table(table, kind + "_lib_table", [(library.stem, "KiCad", library)])
+        text = global_native_table(table, kind, library)
         apply_files({table: text.encode()}, HOME / "library-table-backups" / uuid4().hex)
         self.status.set(f"{library.stem} bağlandı · {table}")
 
-    def create_native(self, kind):
+    def create_native(self, kind, *, activate=True):
         extension = ".kicad_sym" if kind == "symbols" else ".pretty"
         folder = self.native_root / kind
         name = simpledialog.askstring("Yeni kütüphane", f"Kütüphane adı ({extension})\n{folder}", parent=self)
@@ -328,14 +500,16 @@ class LibrariesTab(ttk.Frame):
         except (OSError, ValueError) as error:
             self.status.set(f"Kütüphane oluşturulamadı: {error}")
             return
-        self.reset_filters()
+        self.reset_filters("Şematik" if kind == "symbols" else "Footprint")
         self.refresh(f"{kind}/{path.name}")
-        if self.catalog_key is None and self.native_target is None:
+        if activate and self.catalog_key is None and self.native_target is None:
             self.activate(path, path)
             return
         self.status.set(f"{path.name} oluşturuldu.")
 
-    def create(self):
+        return path
+
+    def create(self, *, activate=True):
         result = NewLibraryDialog(self, self.registry.base).result
         if not result:
             return
@@ -346,12 +520,14 @@ class LibrariesTab(ttk.Frame):
         except (OSError, ValueError, sqlite3.Error) as error:
             self.status.set(f"Kütüphane oluşturulamadı: {error}")
             return
-        if first:
+        self.reset_filters("Katalog")
+        self.refresh(key)
+        if first and activate:
             self.activate(db, dbl)
             return
-        self.reset_filters()
-        self.refresh(key)
         self.status.set(f"{name} oluşturuldu. Açmak için çift tıklayın.")
+
+        return db
 
     def use(self, *, open_catalog=False):
         activate = self.open_catalog if open_catalog and self.open_catalog else self.activate
@@ -441,16 +617,21 @@ class LibrariesTab(ttk.Frame):
         CatalogAuditDialog(self, database, dbl, read_only=self.registry.state["libraries"][key]["archived"])
 
     def setup_portable(self):
+        if self.editor_mode.get() and self.table.selection():
+            self.link_global(self.table.selection()[0])
+            return
         native = self.selected_native()
         if native:
             if messagebox.askokcancel("Global bağlantı", f"KiCad’i kapatın. Bu kütüphane global tabloya eklensin mi?\n{native}", parent=self):
                 self.bind_native(native, kicad_config_dir())
+                self.refresh_links()
             return
         key=self.selected()
         if not key:return
         if not messagebox.askokcancel('KiCad global bağlantısı','Önce KiCad’i kapatın. Seçili katalog bu bilgisayarda global olarak tanımlanacak. Aynı katalog kimliğinin önceki konumu değişebilir. Mevcut ayarlar ve değişen model yolları yedeklenecek.\n\n'+str(self.registry.folder(key)),parent=self):return
         try:
             db,dbl=self.registry.open(key);msg=install_portable(db,dbl)
+            self.refresh_links()
             self.show_paths();self.status.set('Global bağlantılar kuruldu. KiCad’i yeniden açın.')
             noteview(self,'KiCad global bağlantısı',msg)
         except Exception as e:messagebox.showerror('Global bağlantı',str(e),parent=self)

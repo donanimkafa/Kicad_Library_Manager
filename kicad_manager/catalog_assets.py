@@ -11,7 +11,7 @@ import sqlite3
 import tempfile
 import threading
 
-from .storage_layout import asset_files, asset_prefix, asset_root, copy_assets
+from .storage_layout import asset_files, asset_prefix, asset_root, copy_assets, workspace_model
 from .common import HOME, apply_files, digest, kid, kicad_share, need, stamp
 from .catalog_data import catalog_asset_reference, ipn_token, register_global_sources
 from .library_tables import expand, global_tables
@@ -249,8 +249,10 @@ def existing_catalog_model_links(content, database, model, sources, destination=
     return source.encode("utf-8")
 
 
-def collect_catalog_assets(database, part, connection=None, *, destination=None):
+def collect_catalog_assets(database, part, connection=None, *, destination=None, project_assets=None, preserve=(),
+                           picked_libraries=None):
     standard = kicad_share()
+    picked_libraries = picked_libraries or {}
     destination = destination or asset_root(database.parent)
     missing = set()
     model_paths = []
@@ -266,12 +268,19 @@ def collect_catalog_assets(database, part, connection=None, *, destination=None)
         reference = part[key]
         if not reference:
             continue
+        index = 0 if key == "symbol" else 1
+        if key in preserve:
+            if linked and reference == linked[index]:
+                direct[index] = reference
+                direct_model = linked[2]
+            continue
         alias, separator, name = reference.partition(":")
         if not separator or not alias or not name or any(mark in alias + name for mark in "/\\"):
             missing.add(key)
             continue
-        index = 0 if key == "symbol" else 1
-        if linked and reference == linked[index] and (key == "symbol" or part["model_3d"] == linked[2]):
+        picked = picked_libraries.get(key)
+        if (not picked and project_assets is None and linked and reference == linked[index]
+                and (key == "symbol" or part["model_3d"] == linked[2])):
             direct[index] = reference
             if key == "footprint":
                 direct_model = linked[2]
@@ -279,8 +288,16 @@ def collect_catalog_assets(database, part, connection=None, *, destination=None)
         managed = connection.execute(
             "SELECT filename FROM catalog_libraries WHERE alias = ? AND kind = ?", (alias, kind)
         ).fetchone() if connection is not None else None
-        library = destination / kind / managed[0] if managed else find_asset_library(alias, kind, None, standard)
-        if connection is not None and not managed and library and library.exists():
+        if project_assets is not None:
+            library = project_assets.get(key)
+            managed = None
+        elif picked:
+            # A local library can have exactly the same nickname as a global one.
+            library = picked.library
+            managed = None
+        else:
+            library = destination / kind / managed[0] if managed else find_asset_library(alias, kind, None, standard)
+        if project_assets is None and connection is not None and not managed and library and library.exists():
             table, suffix, variable = (("sym", ".kicad_sym", "KICAD10_SYMBOL_DIR") if key == "symbol"
                                        else ("fp", ".pretty", "KICAD10_FOOTPRINT_DIR"))
             stock = Path(os.environ.get(variable) or standard / kind)
@@ -303,7 +320,11 @@ def collect_catalog_assets(database, part, connection=None, *, destination=None)
                 if name not in read_symbol_nodes(library, library.stat().st_mtime_ns):
                     missing.add(key)
                 continue
-            stored = collect_category_symbol(destination / kind, part["category"], reference, library)
+            if (picked or project_assets is not None) and library:
+                stored = add_category_symbol(destination / kind, part["category"], name,
+                                             symbol_nodes(library.read_text("utf-8-sig")))
+            else:
+                stored = collect_category_symbol(destination / kind, part["category"], reference, library)
             if not stored:
                 missing.add(key)
             elif connection is not None:
@@ -319,9 +340,13 @@ def collect_catalog_assets(database, part, connection=None, *, destination=None)
             footprint_content, footprint_name = content, name
             model_paths = footprint_model_references(content)
     resolved = {}
-    if not direct[1] and not (linked and part['model_3d']==linked[2] and str(linked[2]).startswith('$')):
+    picked_fp = picked_libraries.get("footprint")
+    global_model = linked and part["model_3d"] == linked[2] and str(linked[2]).startswith("$")
+    if ("model_3d" not in preserve and (not direct[1] or "footprint" in preserve)
+            and (picked_fp or not global_model)):
         part["model_3d"] = resolve_catalog_model(
-            database, None, standard, part["model_3d"], model_paths, missing, resolved, destination=destination
+            database, None, standard, part["model_3d"], model_paths, missing, resolved,
+            destination=destination, picked=picked_fp
         )
     if footprint_content is not None:
         if connection is not None:
@@ -344,7 +369,19 @@ def footprint_model_references(content):
     ]
 
 
-def resolve_catalog_model(database, project, standard, explicit, model_paths, missing, resolved=None, *, destination=None):
+def picked_model_path(entry, reference, standard):
+    """Resolve model references in the source library before moving them into a catalog."""
+    owner = entry.library / (entry.name + ".kicad_mod")
+    if reference.startswith("${KPY_") and (entry.root / "parts.sqlite").is_file():
+        env, _ = portable_env(entry.root / "parts.sqlite")
+        return expand(reference, env, entry.root)
+    if reference.startswith("${") and not reference.startswith(("${KIPRJMOD}", "${KPM_LIBRARY_ROOT}")):
+        return asset_source_path(reference, entry.root, standard)
+    return workspace_model(reference, owner, entry.root)
+
+
+def resolve_catalog_model(database, project, standard, explicit, model_paths, missing, resolved=None, *,
+                          destination=None, picked=None):
     destination = destination or asset_root(database.parent)
     prefix = asset_prefix(database.parent, "models")
     env, _ = portable_env(database)
@@ -353,7 +390,9 @@ def resolve_catalog_model(database, project, standard, explicit, model_paths, mi
         local = destination / "models" / Path(name).name
         portable = f"{prefix}/{local.name}"
         uri = name.replace("\\", "/")
-        if uri in (portable, f"assets/models/{local.name}") and local.is_file():
+        if picked and name in model_paths:
+            model = picked_model_path(picked, name, standard)
+        elif uri in (portable, f"assets/models/{local.name}") and local.is_file():
             model = local
         else:
             path = expand(uri, env, database.parent)

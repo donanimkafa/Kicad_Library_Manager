@@ -6,7 +6,7 @@ from tkinter import font, ttk
 
 class PartList(tk.Frame):
     keys = ("name", "category", "status", "id")
-    titles = ("MPN / Değer", "Kategori", "Kaynaklar", "IPN")
+    titles = ("Parça adı / MPN", "Kategori", "Kaynaklar", "IPN")
 
     def __init__(self, parent, select, edit, sort):
         super().__init__(parent, bg="white")
@@ -181,6 +181,8 @@ class LibraryList(PartList):
     def __init__(self, parent, select, activate):
         super().__init__(parent, select, activate, self.sort_rows)
         self.order = (None, False)
+        self.linked = set()
+        self.link_action = None
         self.rows = {}
         self.canvas.configure(cursor="hand2")
 
@@ -221,7 +223,24 @@ class LibraryList(PartList):
             for dy in (-5, 0, 5):
                 line(-10,dy, -8,dy)
                 line(8,dy, 10,dy)
-        return 63
+        color = "#139653" if row[0] in self.linked else "#d33636"
+        c.create_oval(59, cy-7, 73, cy+7, fill=color, outline="", tags="global_link")
+        return 83
+
+    def on_dot(self, event):
+        y = self.canvas.canvasy(event.y)
+        return 55 <= getattr(event, "x", -1) <= 77 and abs(y % self.height - self.height // 2) <= 11
+
+    def click(self, event):
+        dot = self.on_dot(event)
+        index = int(self.canvas.canvasy(event.y) // self.height)
+        super().click(event)
+        if dot and 0 <= index < len(self.items) and self.link_action:
+            self.link_action(self.selection()[0])
+
+    def double_click(self, event):
+        if not self.on_dot(event):
+            super().double_click(event)
 
     def sort_rows(self, key):
         self.order = (key, self.order[0] == key and not self.order[1])

@@ -124,3 +124,36 @@ class PreviewViewer(tk.Toplevel):
         if self.timer:
             self.after_cancel(self.timer)
         super().destroy()
+
+
+def attach_preview(tile, png, title, model_tools=()):
+    """Fit an image to its tile and open its full-size viewer on demand."""
+    artwork = PreviewImage(tile.winfo_toplevel(), png)
+    last_size = None
+    magnification = 1
+    def fit(_event=None):
+        nonlocal last_size
+        size = tile.winfo_width(), tile.winfo_height()
+        if size == last_size:
+            return
+        last_size = size
+        scale = artwork.fit(size[0]-14, size[1]-14) * magnification
+        tile.image = artwork.scaled(scale)
+        tile.configure(image=tile.image, text="")
+    def open_view(_event=None):
+        PreviewViewer(tile.winfo_toplevel(), title, artwork)
+    def magnify(factor):
+        nonlocal magnification, last_size
+        magnification = max(.5, min(3, magnification * factor)) if factor else 1
+        last_size = None
+        fit()
+    if model_tools:
+        for button, command in zip(model_tools, (lambda: magnify(0), lambda: magnify(1.25),
+                                                     lambda: magnify(.8), open_view)):
+            button.configure(state="normal", command=command)
+    tile.configure(cursor="hand2", takefocus=True)
+    tile.bind("<Double-1>", open_view)
+    tile.bind("<Return>", open_view)
+    tile.bind("<Configure>", fit)
+    fit()
+    return open_view

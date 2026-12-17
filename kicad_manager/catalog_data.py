@@ -168,6 +168,14 @@ def registry_snapshot(database):
         p['template'] = templates.get((p['category'] or '').casefold())
         if (p.get('footprint') or '').startswith('KPY_') and k in src:
             p['original_footprint'] = src[k][1]
-        try: p.update({a:b for a,b in json.loads(p.get('technical_data') or '{}').items() if a in TECH})
-        except (ValueError,AttributeError): pass
+        try:
+            details = json.loads(p.get("technical_data") or "{}")
+        except (ValueError, TypeError):
+            continue
+        if isinstance(details, dict):
+            p.update({a: b for a, b in details.items() if a in TECH})
+            if isinstance(details.get("kpm_part_name"), str):
+                p["display_name"] = details["kpm_part_name"]
+            if isinstance(details.get("kpm_properties"), dict):
+                p["custom_properties"] = details["kpm_properties"]
     return NS(cat=cat,parts=parts,libs=libs,cats=cats,src=src)

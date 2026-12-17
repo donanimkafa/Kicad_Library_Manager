@@ -8,8 +8,9 @@ import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 
-from .common import kicad_cli, kicad_python, kicad_share
+from .common import kicad_cli, kicad_python, kicad_share, need
 from .kicad_assets import asset_source_path, entry_path, file_version, footprint_model
+from .model_pose import validate_pose, with_pose
 from .sexpr import ch, drop, edit, parse, sub
 
 
@@ -28,8 +29,11 @@ def _render_entry(directory, entry, field, catalog, version):
                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
     with tempfile.TemporaryDirectory(prefix="kicad-preview-") as folder:
         if field == "symbol":
-            command = ["sym", "export", "svg", "--symbol", name, "--output", folder,
-                       str(directory / f"{library}.kicad_sym")]
+            # KiCad can hold its input open while Windows replaces a renamed part.
+            source = directory / f"{library}.kicad_sym"
+            if catalog:
+                source = shutil.copyfile(source, Path(folder) / "preview.kicad_sym")
+            command = ["sym", "export", "svg", "--symbol", name, "--output", folder, str(source)]
         else:
             preview_library = Path(folder) / "preview.pretty"
             preview_library.mkdir()
@@ -76,8 +80,18 @@ def render_footprint_3d(directory, entry, explicit_model, schematic_folder, *, c
     return _render_3d(footprint, model_path, catalog, file_version(footprint), file_version(model_path))
 
 
+def render_model_pose(footprint, model_path, pose, view):
+    """Render an edited model on a temporary footprint, leaving both source files intact."""
+    need(view in ("top", "side", "iso"), "Geçersiz 3B görünüm.")
+    footprint, model_path = Path(footprint), Path(model_path)
+    need(footprint.is_file(), "Footprint dosyası bulunamadı.")
+    need(model_path.is_file(), "3B model dosyası bulunamadı.")
+    return _render_3d(footprint, model_path, True, file_version(footprint), file_version(model_path),
+                      validate_pose(pose), view)
+
+
 @lru_cache(maxsize=32)
-def _render_3d(footprint, model_path, catalog, footprint_version, model_version):
+def _render_3d(footprint, model_path, catalog, footprint_version, model_version, pose=None, view="iso"):
     script = '''
 import sys
 import pcbnew as pcb
@@ -117,10 +131,24 @@ pcb.SaveBoard(output, board)
     with tempfile.TemporaryDirectory(prefix="kicad-3d-") as folder:
         board = Path(folder) / "preview.kicad_pcb"
         image = Path(folder) / "preview.png"
+        width, height = (960, 880) if catalog else (300, 275)
+        if catalog:
+            # Stage after the cache lookup so revisiting a pose reuses its PNG.
+            source = footprint
+            footprint = Path(folder) / "preview.pretty" / source.name
+            footprint.parent.mkdir()
+            if pose is None:
+                shutil.copyfile(source, footprint)
+            else:
+                text = with_pose(source.read_text(encoding="utf-8-sig"), pose)
+                footprint.write_text(text, encoding="utf-8")
+                width, height = 720, 640
+        camera = ["--side", "front" if view == "side" else "top"]
+        if view == "iso":
+            camera.extend(["--rotate", "-35,0,30"])
         subprocess.run([str(kicad_python()), "-c", script,
                         str(footprint.parent), footprint.stem, str(model_path), str(board)], **options)
         subprocess.run([str(kicad_cli()), "pcb", "render",
-                        "--width", "960" if catalog else "300", "--height", "880" if catalog else "275",
-                        "--side", "top", "--rotate", "-35,0,30",
+                        "--width", str(width), "--height", str(height), *camera,
                         "--output", str(image), str(board)], **options)
         return image.read_bytes()

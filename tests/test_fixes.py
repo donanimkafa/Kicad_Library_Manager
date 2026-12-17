@@ -154,6 +154,7 @@ class TestMakerAndCatalogUI(unittest.TestCase):
                             conn.execute("SELECT manufacturer FROM kpm_manufacturers WHERE id = ?", (ipn,)).fetchone()
                         )
             finally:
+                win.update_idletasks()
                 win.destroy()
 
 

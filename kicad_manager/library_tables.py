@@ -6,7 +6,7 @@ import os
 import re
 
 from .common import kicad_config_dir, kid, read
-from .sexpr import ch, one, parse, sexpr_children, v
+from .sexpr import ch, drop, edit, one, parse, sexpr_children, v
 
 
 def expand(s,env,base):
@@ -77,3 +77,35 @@ def library_table(path, root_name, entries):
     if not additions:
         return source
     return source.rstrip()[:-1].rstrip() + "\n" + "\n".join(additions) + "\n)\n"
+
+
+def global_paths():
+    """Return active native libraries and the SQLite targets of Database entries."""
+    cfg = kicad_config_dir()
+    notes, paths = [], set()
+    for kind in ("sym", "fp"):
+        for typ, path in global_tables(cfg, kid(), kind, notes).values():
+            if typ == "KiCad":
+                paths.add(path)
+            elif typ == "Database" and kind == "sym":
+                try:
+                    source = json.loads(read(path))["source"]["connection_string"]
+                    match = re.search(r"(?:^|;)\s*Database\s*=\s*([^;]+)", source, re.I)
+                    if match:
+                        paths.add(path.parent / match[1].strip().strip('"{}'))
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    notes.append(str(error))
+    missing = sorted({match for note in notes for match in re.findall(r"\$\{(KPY_CFG_[a-zA-Z0-9_]+)\}", note)})
+    if missing:
+        notes.insert(0, f"KiCad yol değişkeni eksik · {missing[0]}. KiCad kapalıyken ilgili kataloğu yeniden global bağlayın.")
+    return paths, notes
+
+def global_native_table(table, kind, library):
+    if table.exists():
+        source = read(table)
+        env, _ = env_for(table.parent, kid())
+        for row in ch(parse(source), "lib"):
+            disabled = one(row, "disabled")
+            if disabled and v(row, "type") == "KiCad" and expand(v(row, "uri"), env, table.parent) == library:
+                return edit(source, [drop(disabled)])
+    return library_table(table, kind + "_lib_table", [(library.stem, "KiCad", library)])

@@ -49,7 +49,8 @@ def delete_record(database, ipn, expected):
         connection.execute("DELETE FROM resistors WHERE id = ?", (ipn,))
 
 
-def save_record(database, category, ipn, expected, values, maker, technical_json, supplier_mpn):
+def save_record(database, category, ipn, expected, values, maker, technical_json, supplier_mpn, *,
+                project_assets=None, preserve_assets=(), picked_libraries=None):
     """Commit the record and its managed assets together, using the loaded row as the edit token."""
     columns = ", ".join(column for column, _ in FIELDS)
     missing = set()
@@ -67,11 +68,22 @@ def save_record(database, category, ipn, expected, values, maker, technical_json
         if ipn:
             row = current_record(connection, ipn, expected)
             saved = dict(zip((column for column, _ in FIELDS), row))
+        if project_assets is not None and not ipn and not any(part[k] for k in codes):
+            match = connection.execute(
+                "SELECT r.id FROM resistors r LEFT JOIN catalog_part_sources s ON r.id=s.id "
+                "WHERE r.resistance=? AND COALESCE(NULLIF(s.symbol,''),r.symbol)=? "
+                "AND COALESCE(NULLIF(s.footprint,''),r.footprint)=? AND r.mpn='' LIMIT 1",
+                (part["resistance"], part["symbol"], part["footprint"])).fetchone()
+            if match:
+                raise ValueError(f"Aynı değer ve çizimler mevcut ({match[0]}).")
         changed_codes = {key: part[key] for key in codes if saved is None or part[key] != saved[key]}
         duplicate = duplicate_code(connection, changed_codes, ipn)
         if duplicate:
             raise ValueError(duplicate)
-        change_assets = saved is None or any(part[key] != saved[key] for key in fields)
+        picked = {key: entry for key, entry in (picked_libraries or {}).items()
+                  if key in ("symbol", "footprint") and entry.ref == part[key]}
+        change_assets = (saved is None or project_assets is not None or bool(picked)
+                         or any(part[key] != saved[key] for key in fields))
         new_record = not ipn
         if new_record:
             mpn = original["mpn"] if original["mpn"] == supplier_mpn else ""
@@ -80,7 +92,14 @@ def save_record(database, category, ipn, expected, values, maker, technical_json
         with (staged_catalog_assets(database, connection) if change_assets else nullcontext()) as stage:
             if change_assets:
                 part["id"] = ipn
-                missing = collect_catalog_assets(database, part, connection=connection, destination=stage)
+                options = {"project_assets": project_assets} if project_assets is not None else {}
+                if picked:
+                    options["picked_libraries"] = picked
+                if preserve_assets:
+                    if not saved or any(k not in ("footprint", "model_3d") or saved[k] != part[k] for k in preserve_assets):
+                        raise ValueError("Korunacak çizim bağlantısı değişti.")
+                    options["preserve"] = preserve_assets
+                missing = collect_catalog_assets(database, part, connection=connection, destination=stage, **options)
                 require_catalog_assets(missing, explicit_model=bool(original["model_3d"]))
             values = [part[column] for column, _ in FIELDS]
             if not new_record:

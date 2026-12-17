@@ -73,4 +73,5 @@ class EquivalentTests(TestCase):
                 self.assertTrue(view.match_view.winfo_exists())
                 self.assertEqual(before, [db.read_bytes() for db, _, _ in sources])
             finally:
+                root.update_idletasks()
                 root.destroy()

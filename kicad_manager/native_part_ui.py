@@ -4,19 +4,31 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk, StringVar, Canvas
 
 from .catalog_ui import CatalogWindow
+from .custom_properties import validate_properties
+from .kicad_assets import footprint_geometry, footprint_model
 from .native_parts import NativeParts
+from .previews import render_model_pose
 from .supplier_fields import matching_parts
 from .symbol_library import SymbolLibrary
 
 
 class NativePartWindow(CatalogWindow):
-    def __init__(self, window, path, close):
+    def __init__(self, window, path, close, *, on_jlc=None):
         self.store = NativeParts(path)
-        super().__init__(window, None, path, None, on_back=close, back_label="Geri", library_name=path.stem)
+        self.pose_draft = self.pose_editor = None
+        super().__init__(window, None, path, None, on_back=close, back_label="Geri", library_name=path.stem,
+                         on_jlc=on_jlc)
+
+    def form_state(self):
+        return (*super().form_state(), self.pose_draft)
 
     def build_model_editor(self, page, row):
         controls = ttk.Frame(page)
         controls.grid(row=row, columnspan=3, sticky="ew")
+        self.align_button = ttk.Button(controls, text="3B hizala", command=self.align_model)
+        self.align_button.pack(side="left", padx=(0, 6))
+        for key in ("footprint", "model_3d"):
+            self.fields[key].trace_add("write", self.reset_pose)
         ttk.Button(controls, text="Model ekle", command=self.append_model).pack(side="left")
         ttk.Button(controls, text="Tümünü temizle", command=self.clear_models).pack(side="left")
         ttk.Label(page, text="Boş bırakılan model bağlantıları kaydedilirken kaldırılır.").grid(
@@ -35,6 +47,51 @@ class NativePartWindow(CatalogWindow):
         self.model_rows.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         self.model_rows.columnconfigure(1, weight=1)
         self.extra_models = []
+
+    def reset_pose(self, *_):
+        self.pose_draft = None
+
+    def align_model(self):
+        from .model_pose_ui import ModelPoseEditor
+
+        if self.pose_editor is not None or self.picker is not None:
+            return
+        key = self.selected
+        row = self.store.records.get(key)
+
+        def current():
+            return (self.selected == key and self.store.records.get(key) is row and
+                    "footprint" not in self.picked_libraries and
+                    all(self.fields[k].get().strip() == row[k] for k in ("footprint", "model_3d")))
+
+        if not row or not current():
+            self.status.set("Önce footprint ve 3B model bağlantısını kaydedin.")
+            return
+        try:
+            footprint, model, original = self.store.model_for_alignment(key)
+        except (OSError, ValueError) as error:
+            self.status.set(str(error))
+            return
+
+        def render(pose, view):
+            return render_model_pose(footprint, model, pose, view)
+
+        def finish(pose):
+            self.pose_editor = None
+            self.body.pack(fill="both", expand=True)
+            if pose is None:
+                return
+            if not current():
+                self.status.set("Footprint veya 3B model değişti. Hizalama iptal edildi.")
+                return
+            self.pose_draft = pose if pose != original else None
+            self.status.set("İlk modelin hizalamasını footprint'e yazmak için Kaydet’e basın."
+                            if self.pose_draft else "Kayıtlı hizalama korundu.")
+
+        self.pose_editor = ModelPoseEditor(self.body.master, model.name, self.pose_draft or original,
+                                           render, finish, original_pose=original)
+        self.body.pack_forget()
+        self.pose_editor.pack(fill="both", expand=True)
 
     def append_model(self):
         self.add_model()
@@ -64,9 +121,26 @@ class NativePartWindow(CatalogWindow):
         for child in self.model_rows.winfo_children():
             child.destroy()
         self.extra_models.clear()
+        self.original_extras = tuple(models)
         self.model_canvas.yview_moveto(0)
-        for model in models:
+        for model in self.original_extras:
             self.add_model(model)
+
+    def apply_footprint(self, directory, selection, *, entry=None):
+        super().apply_footprint(directory, selection, entry=entry)
+        if not entry or self.store.symbols:
+            return
+        # A replacement drawing can have its own extra models and transforms.
+        # Keep any paths the user has already edited in the draft.
+        if tuple(var.get() for var in self.extra_models) != self.original_extras:
+            return
+        try:
+            nodes = footprint_geometry(directory, entry.physical_ref)
+        except (OSError, ValueError, IndexError):
+            return
+        models = [node[1] for node in nodes if isinstance(node, list) and len(node) > 1
+                  and node[0] == "model" and isinstance(node[1], str)]
+        self.reset_models(models[1:])
 
     def supplier_matches(self, field, product):
         return matching_parts(self.store.records.items(), field, product)
@@ -90,18 +164,26 @@ class NativePartWindow(CatalogWindow):
         keys = self.table.selection()
         if not keys or keys[0] == self.selected:
             return
+        self.reset_picks()
         self.selected = keys[0]
         row = self.store.records[self.selected]
         self.ipn.set(self.selected if self.store.symbols else Path(self.selected).stem)
-        self.id_entry.state(["readonly"])
+        self.id_entry.state(["!readonly" if self.store.symbols else "readonly"])
+        self.load_properties(row.get("custom_properties", {}).items())
         for key, var in self.fields.items():
             var.set(row.get(key, ""))
+        if self.store.symbols and not row["model_3d"] and row["footprint"]:
+            # Earlier JLC imports stored the model on the footprint only.
+            model = footprint_model(self.store.path.parent.parent / "footprints", row["footprint"])
+            if isinstance(model, str):
+                self.fields["model_3d"].set(model)
         self.reset_models(row.get("models", ())[1:])
         self.clean_state = self.form_state()
         self.status.set(self.ipn.get())
 
     def duplicate(self):
         super().duplicate()
+        self.reset_pose()
         self.copying = True
         self.ipn.set("")
         self.id_entry.state(["!readonly"])
@@ -114,19 +196,48 @@ class NativePartWindow(CatalogWindow):
 
     def save(self):
         values = {key: var.get().strip() for key, var in self.fields.items()}
+        if self.pose_draft is not None:
+            values["model_pose"] = self.pose_draft
         if hasattr(self, "extra_models") and (self.selected or self.extra_models):
             values["models"] = [values["model_3d"], *(var.get().strip() for var in self.extra_models)]
-        name = self.ipn.get().strip() or values["mpn"] or values["resistance"]
+        name = self.ipn.get().strip()
+        if not self.selected:
+            name = name or values["mpn"] or values["resistance"]
+        kind = self.store.kind
+        choice = self.picked_libraries.get(kind)
+        if choice and choice.ref != values[kind]:
+            choice = None
+        if choice and kind == "footprint" and values["model_3d"] == self.auto_model:
+            # Retain relative sources until the store copies them into the workspace.
+            original = footprint_model(choice.library.parent, choice.physical_ref)
+            if original and "${" not in original and not Path(original).is_absolute():
+                values["model_3d"] = original
+                if "models" in values:
+                    values["models"][0] = original
+        if choice and self.selected:
+            current_name = self.store.records[self.selected][kind].partition(":")[2]
+            if choice.library.resolve() == self.store.path.resolve() and choice.name == current_name:
+                choice = None
+                values[kind] = self.store.records[self.selected][kind]
+            elif not messagebox.askyesno("Çizimi değiştir",
+                    f"{name} çizimi {choice.ref} ile değiştirilsin mi?\nKaynak kütüphane · {choice.library}",
+                    parent=self.window, default=messagebox.NO):
+                return
         try:
-            key = self.store.save(self.selected, name, values, duplicate=self.copying and self.selected is None)
+            if self.property_editor:
+                values["custom_properties"] = validate_properties(self.property_editor.rows())
+            key = self.store.save(self.selected, name, values, duplicate=self.copying and self.selected is None,
+                                  choice=choice)
         except (ValueError, OSError) as error:
             messagebox.showerror("Kayıt hatası", str(error), parent=self.window)
             return
+        renamed = self.selected and self.selected != key
         self.selected = None
         self.search.set("")
         self.table.selection_set(key)
         self.load_selection(None)
-        self.status.set(f"{name} kaydedildi.")
+        self.status.set(f"{name} kaydedildi." + (" Mevcut projelerdeki eski sembol bağlantılarını kontrol edin."
+                                                if renamed else ""))
 
     def delete_part(self):
         selection = self.table.selection()
@@ -135,7 +246,7 @@ class NativePartWindow(CatalogWindow):
             return
         self.load_selection(None)
         key = selection[0]
-        if messagebox.askyesno("Parçayı kaldır", f"{self.ipn.get()} kaldırılsın mı?", parent=self.window):
+        if messagebox.askyesno("Parçayı kaldır", f"{key} kaldırılsın mı?", parent=self.window):
             try:
                 self.store.remove(key)
             except (ValueError, OSError) as error:
@@ -181,16 +292,18 @@ class PartEditorPanel(ttk.Frame):
     """A part editor hosted by the current page, without a separate Tk window."""
 
     def __init__(self, parent, database, dbl, on_close, *, category=None, ipn=None,
-                 supplier=None, library_name=None, read_only=False):
+                 supplier=None, library_name=None, read_only=False, on_jlc=None, registry=None):
         super().__init__(parent)
         self.on_close = on_close
         try:
             if database.suffix.lower() in (".pretty", ".kicad_sym"):
-                self.view = NativePartWindow(self, database, self.close)
+                self.view = NativePartWindow(self, database, self.close, on_jlc=on_jlc)
             else:
                 self.view = CatalogWindow(self, database, dbl, category, on_back=self.close,
-                                          back_label="Geri", library_name=library_name, read_only=read_only)
+                                          back_label="Geri", library_name=library_name, read_only=read_only,
+                                          on_jlc=on_jlc)
             view = self.view
+            view.registry = registry
             if ipn and view.table.exists(ipn):
                 view.table.selection_set(ipn)
                 view.table.see(ipn)
@@ -202,6 +315,8 @@ class PartEditorPanel(ttk.Frame):
             raise
 
     def close(self):
+        if getattr(self.view, "pose_editor", None) is not None:
+            return False
         if self.view.form_state() != self.view.clean_state and not messagebox.askyesno(
                 "Kaydedilmemiş değişiklikler", "Değişiklikler kaydedilmeden çıkılsın mı?",
                 parent=self.winfo_toplevel(), default=messagebox.NO):

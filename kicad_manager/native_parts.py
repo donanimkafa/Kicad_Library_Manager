@@ -6,10 +6,12 @@ from uuid import uuid4
 import json
 
 from .common import HOME, apply_files, content_hash, digest, kicad_share, kid, need, q
+from .custom_properties import read_properties, update_properties
 from .geometry import symbol_source
 from .kicad_assets import file_version, find_asset_library
 from .library_tables import env_for, expand
-from .sexpr import ch, drop, edit, one, parse, prop, raw, sub, symtext, v
+from .model_pose import read_pose, with_pose
+from .sexpr import ch, drop, edit, field, one, parse, prop, raw, sub, symtext, v
 from .symbol_library import SymbolLibrary, append_nodes, property_text
 from .storage_layout import workspace_model
 
@@ -24,7 +26,8 @@ def is_native(path):
 
 def native_snapshot(path):
     store = NativeParts(path)
-    parts = {key: dict(row, id=key, category=path.stem) for key, row in store.records.items()}
+    parts = {key: dict(row, id=key, category=path.stem, display_name=key if store.symbols else "")
+             for key, row in store.records.items()}
     return SimpleNamespace(cat=digest(str(path.resolve()).casefold())[:20], parts=parts,
                            cats=[path.stem], src={}, libs={})
 
@@ -35,6 +38,22 @@ def native_asset(path, kind, alias):
     suffix = ".kicad_sym" if kind == "symbols" else ".pretty"
     candidate = path.parent.parent / kind / (alias + suffix)
     return candidate if candidate.exists() else None
+
+
+def _alternative_names(value, key):
+    links = json.loads(value or "[]")
+    need(isinstance(links, list) and all(isinstance(item, str) for item in links),
+         f"Geçersiz alternatif parça listesi: {key}")
+    return set(links)
+
+
+def _alternative_change(node, links):
+    value = json.dumps(sorted(links), ensure_ascii=False)
+    existing = prop(node, "KPM Alternatives")
+    if existing:
+        return sub(existing[2], value)
+    pos = node.end - 1
+    return pos, pos, "\n" + property_text("KPM Alternatives", value) + "\n"
 
 
 class NativeParts:
@@ -81,6 +100,7 @@ class NativeParts:
                 values = dict.fromkeys(self.properties, "")
             values.update(self.direct_properties(node))
             values["symbol"] = f"{self.path.stem}:{key}"
+            values["custom_properties"] = read_properties(node)
             visiting.remove(key)
             records[key] = values
             return values
@@ -106,32 +126,45 @@ class NativeParts:
             records[key] = values
         self.records, self.files, self.file_versions = records, files, versions
 
-    def source_path(self, ref):
+    def source_path(self, ref, choice=None):
         alias, sep, name = ref.partition(":")
         need(sep and alias and name and not any(c in alias+name for c in '/\\:') and alias not in (".", ".."),
              "Kaynak kütüphaneyi Kütüphane:Parça biçiminde seçin.")
-        folder = self.path.parent / (alias + self.path.suffix)
-        if not folder.exists():
+        folder = choice.library if choice else self.path.parent / (alias + self.path.suffix)
+        if choice:
+            need(choice.ref == ref and folder.suffix.lower() == self.path.suffix.lower(),
+                 "Seçilen kaynak kütüphane değişti. Yeniden seçin.")
+        elif not folder.exists():
             folder = find_asset_library(alias, "symbols" if self.symbols else "footprints", self.path.parent, kicad_share())
         need(folder and folder.exists(), f"Kaynak kütüphane bulunamadı: {alias}")
         return folder if self.symbols else folder / (name + ".kicad_mod")
 
-    def render(self, selected, name, values, *, duplicate=False, model_files=None):
-        need(name and name not in (".", "..") and not name.endswith((".", " ")) and
+    def render(self, selected, name, values, *, duplicate=False, model_files=None, choice=None):
+        need(name and name == name.strip() and name not in (".", "..") and not name.endswith(".") and
              not PureWindowsPath(name).is_reserved() and not any(c in '<>:"/\\|?*' or ord(c)<32 for c in name),
              "Geçerli bir parça adı girin.")
         key = name if self.symbols else name + ".kicad_mod"
-        need(selected == key or (selected is None and key not in self.records), "Bu parça adı zaten kullanılıyor.")
-        ref = values.get(self.kind, "")
+        need(selected is None or selected in self.records, "Seçili parça bulunamadı. Kütüphaneyi yeniden açın.")
+        need(self.symbols or selected in (None, key), "Kayıtlı footprint dosyasının adı değiştirilemez.")
+        need(selected == key or key not in self.records, "Bu parça adı zaten kullanılıyor.")
+        previous = self.records.get(selected, {})
+        ref = values.get(self.kind, previous.get(self.kind, ""))
         source = None
+        if selected and choice:
+            # A confirmed drawing replacement keeps the target's local alternative links.
+            values = dict(values, alternatives=previous.get("alternatives", ""))
+            selected = None
         if selected:
-            need(ref == self.records[key][self.kind], "Mevcut parçanın çizimini değiştirmek için yeni bir taslak açın.")
+            need(ref == previous[self.kind] or (self.symbols and ref == f"{self.path.stem}:{name}"),
+                 "Mevcut parçanın çizimini değiştirmek için yeni bir taslak açın.")
             if self.symbols:
-                text = raw(self.symbols.text, self.symbols.symbols[key])
+                original = self.symbols.symbols[selected]
+                text = (raw(self.symbols.text, original) if key == selected
+                        else symtext(self.symbols.text, original, name))
             else:
                 text = self.files[key].decode("utf-8-sig")
         elif ref:
-            source = self.source_path(ref)
+            source = self.source_path(ref, choice)
             if self.symbols:
                 if source.resolve() != self.symbols.path:
                     self.symbols.check_source_version(SymbolLibrary(source))
@@ -151,7 +184,7 @@ class NativeParts:
             if k == "alternatives" and k not in values:
                 continue
             value = values.get(k, "")
-            if selected and (k not in values or value == self.records[key][k]):
+            if selected and (k not in values or value == previous[k]):
                 continue
             old = prop(node, label)
             if not selected and not value and old and (not duplicate or k not in values):
@@ -187,27 +220,67 @@ class NativeParts:
         if additions:
             changes.append((node.end-1, node.end-1, "\n"+"\n".join(additions)+"\n"))
         updated = edit(text, changes)
+        if self.symbols and "custom_properties" in values:
+            updated = update_properties(updated, values["custom_properties"],
+                                        original=previous.get("custom_properties", {}))
+        if "model_pose" in values:
+            need(selected and not self.symbols and v(parse(updated), "model") == self.records[key]["model_3d"],
+                 "Footprint veya 3B model değişti. Önce kaydedip yeniden hizalayın.")
+            updated = with_pose(updated, values["model_pose"])
         if not self.symbols and source and source.parent.resolve() != self.path.resolve():
             updated = self.collect_relative_models(source, updated, model_files if model_files is not None else {})
         return key, updated
 
-    def save(self, selected, name, values, *, duplicate=False):
+    def _renamed_symbol(self, selected, name, updated):
+        """Rewrite local dependencies alongside the renamed drawing, in one library write."""
+        lib = self.symbols
+        edited = parse(updated)
+        outgoing = _alternative_names(field(edited, "KPM Alternatives"), selected)
+        renamed_links = outgoing - {selected, name}
+        changes = []
+        for other, node in lib.symbols.items():
+            if other == selected:
+                continue
+            if v(node, "extends") == selected:
+                changes.append(sub(one(node, "extends")[1], name))
+            links = self.alternatives(other)
+            if selected not in links and other not in outgoing:
+                continue
+            # AlternativesDialog stores each pair on the lexicographically first symbol.
+            revised = links - {selected}
+            if other < name:
+                revised.add(name)
+                renamed_links.discard(other)
+            else:
+                renamed_links.add(other)
+            if revised != links:
+                changes.append(_alternative_change(node, revised))
+        if outgoing != renamed_links:
+            updated = edit(updated, [_alternative_change(edited, renamed_links)])
+        old = lib.symbols[selected]
+        changes.append((old.start, old.end, updated))
+        return edit(lib.text, changes)
+
+    def save(self, selected, name, values, *, duplicate=False, choice=None):
         model_files = {}
-        key, updated = self.render(selected, name, values, duplicate=duplicate, model_files=model_files)
+        key, updated = self.render(selected, name, values, duplicate=duplicate, model_files=model_files, choice=choice)
         if self.symbols:
             lib = self.symbols
-            if selected:
-                original = lib.symbols[key]
+            if selected and selected != key:
+                content = self._renamed_symbol(selected, key, updated)
+            elif selected:
+                original = lib.symbols[selected]
                 content = edit(lib.text, [(original.start, original.end, updated)])
             else:
                 content = append_nodes(lib.text, lib.root, [updated])
             lib._save(content)
         else:
-            self.write_file(key, updated.encode(), model_files)
+            encoding = "utf-8-sig" if self.files.get(key, b"").startswith(b"\xef\xbb\xbf") else "utf-8"
+            self.write_file(key, updated.encode(encoding), model_files)
         self.reload()
         return key
 
-    def import_footprint(self, source):
+    def footprint_changes(self, source):
         target = self.path / source.name
         need(not target.exists(), "Footprint zaten var.")
         data = source.read_bytes()
@@ -215,6 +288,10 @@ class NativeParts:
         files = {}
         updated = self.collect_relative_models(source, text, files)
         files[target] = updated.encode("utf8") if updated != text else data
+        return files
+
+    def import_footprint(self, source):
+        files = self.footprint_changes(source)
         apply_files(files, HOME / "footprint-backups" / uuid4().hex)
         self.reload()
         return source.name
@@ -239,29 +316,42 @@ class NativeParts:
             edits.append(sub(model[1], destination.resolve().as_posix()))
         return edit(text, edits)
 
+    def model_path(self, key, reference, env=None):
+        owner = self.path if self.symbols else self.path / key
+        root = self.path.parent.parent
+        path = workspace_model(reference, owner, root)
+        if "${" in str(path):
+            if env is None:
+                env, _ = env_for(root, kid())
+            path = expand(reference, env, owner.parent)
+        return path
+
+    def model_for_alignment(self, key):
+        need(key in self.files, "Önce kayıtlı bir footprint seçin.")
+        footprint = self.path / key
+        need(footprint.read_bytes() == self.files[key], "Footprint değişti. Kütüphaneyi yeniden açın.")
+        reference = self.records[key]["model_3d"]
+        need(reference and not reference.startswith("kicad-embed://"), "Önce bir 3B model dosyası bağlayıp kaydedin.")
+        model = self.model_path(key, reference)
+        need(model.is_file(), f"3B model dosyası bulunamadı · {model.name}")
+        return footprint, model, read_pose(self.files[key].decode("utf-8-sig"))
+
     def missing_models(self):
         root = self.path.parent.parent
         env, _ = env_for(root, kid())
         issues = []
         for key, row in self.records.items():
-            owner = self.path if self.symbols else self.path / key
             references = ([row["model_3d"]] if self.symbols else
                           [item[1] for item in ch(parse(self.files[key].decode("utf-8-sig")), "model")])
             for reference in references:
                 if not reference or reference.startswith("kicad-embed://"):
                     continue
-                path = workspace_model(reference, owner, root)
-                if "${" in str(path):
-                    path = expand(reference, env, owner.parent)
-                if not path.is_file():
+                if not self.model_path(key, reference, env).is_file():
                     issues.append(f"{key} · 3B model bulunamadı: {reference}")
         return issues
 
     def alternatives(self, key):
-        links = json.loads(self.records[key].get("alternatives") or "[]")
-        need(isinstance(links, list) and all(isinstance(item, str) for item in links),
-             f"Geçersiz alternatif parça listesi: {key}")
-        return set(links)
+        return _alternative_names(self.records[key].get("alternatives"), key)
 
     def write_file(self, key, data, model_files):
         target = self.path / key

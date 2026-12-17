@@ -47,7 +47,7 @@ class NativePartTests(TestCase):
             try:
                 view = CategoryWindow(win, None, None, reg)
                 self.assertEqual(view.catalog.snap.parts["J1"]["symbol"], "Company:J1")
-                self.assertEqual(set(view.pages), {"Katalog", "Tüm Parçalar", "Kütüphaneler", "Tedarikçi Arama", "API Ayarları"})
+                self.assertEqual(set(view.pages), {"Katalog", "Tüm Parçalar", "Kütüphaneler", "Projeden Aktar", "Tedarikçi Arama", "API Ayarları"})
                 for name in view.pages:
                     view.navigate(name)
                     self.assertEqual(view.pages[name].winfo_manager(), "pack")

@@ -13,6 +13,8 @@ import tkinter as tk
 
 from kicad_manager import catalog_ui, previews
 from kicad_manager.archives import package_native
+from kicad_manager.catalog_browser import combined_snapshot
+from kicad_manager.catalog_data import registry_snapshot
 from kicad_manager.catalog_records import merge_technical
 from kicad_manager.catalog_store import LibraryRegistry, openbase, prepare_catalog
 from kicad_manager.kicad_assets import footprint_model
@@ -51,6 +53,34 @@ class LibraryWorkflows(TestCase):
         registry.state = {"active": None, "libraries": {}}
         registry.create("Base")
         return registry
+
+    def test_global_dot(self):
+        self.write_symbols('(symbol "Example")')
+        with mock.patch.dict("os.environ", KICAD_CONFIG_HOME=str(self.root)), \
+                mock.patch("kicad_manager.libraries_ui.HOME", self.root), \
+                mock.patch("kicad_manager.libraries_ui.messagebox.showerror", side_effect=AssertionError):
+            tab = LibrariesTab(self.window(), self.workspace(), mock.Mock())
+            key = "symbols/Local.kicad_sym"
+            idx = next(i for i, row in enumerate(tab.table.items) if row[0] == key)
+            self.assertNotIn(key, tab.table.linked)
+            tab.table.click(SimpleNamespace(x=66, y=idx * tab.table.height + tab.table.height // 2))
+            self.assertIn(key, tab.table.linked)
+            table = self.root / "10.0" / "sym-lib-table"
+            original = table.read_text("utf8")
+            tab.link_global(key)
+            self.assertEqual(original, table.read_text("utf8"))
+            table.write_text(original.replace("(lib ", "(lib (disabled) "), "utf8")
+            tab.refresh_links()
+            self.assertNotIn(key, tab.table.linked)
+            tab.link_global(key)
+            self.assertIn(key, tab.table.linked)
+            tab.link_global("footprints/Pkg.pretty")
+            self.assertIn("footprints/Pkg.pretty", tab.table.linked)
+            catalog = next(iter(tab.registry.state["libraries"]))
+            with mock.patch("kicad_manager.portable.HOME", self.root), \
+                    mock.patch("kicad_manager.catalog_paths.HOME", self.root):
+                tab.link_global(catalog)
+                self.assertIn(catalog, tab.table.linked)
 
     def test_simultaneous_catalog_creation_keeps_both_registrations(self):
         self.workspace()
@@ -589,8 +619,8 @@ class LibraryWorkflows(TestCase):
             with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute("INSERT INTO resistors(id,category,symbol,footprint,resistance,part_code) "
                              "VALUES ('R1','Genel','Device:R','','10','')")
-        self.write_symbols('(symbol "R1")')
-        self.fp.write_text('(footprint "F")')
+        self.write_symbols('(symbol "R1" (property "Footprint" "Pkg:F"))')
+        self.fp.write_text('(footprint "F" (model "${KIPRJMOD}/models/F.step"))')
         self.symbol.with_name("Broken.kicad_sym").write_text("(bad")
         root = self.window()
         app = CategoryWindow(root, first, dbl, registry)
@@ -601,9 +631,9 @@ class LibraryWorkflows(TestCase):
             view.after_cancel(view.scan_timer)
             view.finish_scan()
         complete()
-        self.assertEqual(len(view.table.items), 5)
+        self.assertEqual(len(view.table.items), 4)
         self.assertEqual(len(view.snap.errors), 1)
-        self.assertEqual(len({row[0] for row in view.table.items}), 5)
+        self.assertEqual(len({row[0] for row in view.table.items}), 4)
         view.query.set("Second")
         self.assertEqual(view.current, (second, "R1"))
         self.assertIn("Second", view.table.items[0][4])
@@ -621,12 +651,48 @@ class LibraryWorkflows(TestCase):
         self.assertTrue(view.edit_button.instate(["disabled"]))
         view.open_part()
         self.assertIsNone(app.editor)
-        view.library.set("Pkg · Footprint")
-        view.filter()
-        self.assertEqual(view.current, (self.fp.parent, self.fp.name))
+        self.assertNotIn("Pkg · Footprint", view.snap.sources)
+        view.library.current(0)
+        view.query.set("Pkg:F")
+        self.assertEqual(len(view.table.items), 1)
+        self.assertEqual(view.current, (self.symbol, "R1"))
+        self.assertEqual(view.table.items[0][3], "Tanımlı")
+        self.assertIn("Pkg:F", view.table.items[0][4])
+        part = view.snap.parts[view.current]
+        self.assertEqual(part["model_3d"], "${KIPRJMOD}/models/F.step")
+        with mock.patch("kicad_manager.catalog_browser.render_footprint_3d") as render:
+            view.preview("model_3d", part, part["aliases"])
+            render.assert_called_once_with(self.fp.parent.parent, "Pkg:F", part["model_3d"], self.root, catalog=True)
         view.open_part()
-        self.assertEqual(app.editor.view.store.path, self.fp.parent)
+        self.assertEqual(app.editor.view.store.path, self.symbol)
         self.assertEqual(app.database, first)
+
+    def test_all_parts_uses_symbols_even_when_footprint_is_shared_or_missing(self):
+        db, _ = self.workspace().open("default")
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("INSERT INTO resistors(id,category,symbol,footprint,resistance,part_code) "
+                         "VALUES ('F','OnlyFootprints','','Pkg:F','','')")
+        self.write_symbols('(symbol "R1" (property "Footprint" "Pkg:F"))'
+                           '(symbol "R2" (extends "R1"))'
+                           '(symbol "R3" (extends "R1") (property "3D Model" "Custom.step"))'
+                           '(symbol "R4") (symbol "R5" (property "Footprint" "Pkg:Missing"))')
+        self.fp.write_text('(footprint "F" (model "F.step"))')
+        self.fp.with_name("Extra.kicad_mod").write_text('(footprint "Extra" (property "Symbol" "Local:R1"))')
+        sources = [(db, "Base", False), (self.fp.parent, "Pkg", False), (self.symbol, "Local", False)]
+        with mock.patch("kicad_manager.catalog_browser.footprint_model", wraps=footprint_model) as read_model:
+            snap = combined_snapshot(sources)
+        self.assertEqual(snap.errors, [])
+        self.assertEqual(snap.cats, ["Local"])
+        self.assertEqual(snap.sources, ["Base", "Local"])
+        self.assertEqual(set(snap.parts), {(self.symbol, f"R{i}") for i in range(1, 6)})
+        self.assertEqual(read_model.call_count, 2)
+        self.assertEqual(snap.parts[self.symbol, "R1"]["model_3d"], "F.step")
+        self.assertEqual(snap.parts[self.symbol, "R2"]["model_3d"], "F.step")
+        self.assertEqual(snap.parts[self.symbol, "R3"]["model_3d"], "Custom.step")
+        self.assertEqual(snap.parts[self.symbol, "R4"]["footprint"], "")
+        self.assertEqual(snap.parts[self.symbol, "R5"]["model_3d"], "")
+        self.assertEqual(set(registry_snapshot(self.fp.parent).parts), {"F.kicad_mod", "Extra.kicad_mod"})
+        self.assertIn("F", registry_snapshot(db).parts)
 
     def test_library_filters_selection_and_supplier_targets(self):
         registry = self.workspace()

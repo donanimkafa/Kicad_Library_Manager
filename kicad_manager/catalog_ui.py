@@ -11,15 +11,20 @@ import os
 import sqlite3
 import tkinter as tk
 
-from .catalog_assets import populate_missing_models
+from .catalog_assets import picked_model_path, populate_missing_models
 from .catalog_data import FIELDS, TECHNICAL_TEMPLATES
 from .catalog_records import delete_record, merge_technical, read_record, save_record
 from .catalog_dialogs import AlternativesDialog, LibraryPicker
 from .catalog_paths import installed
 from .common import kicad_share
-from .kicad_assets import footprint_model, stock_footprints, stock_symbols
+from .custom_properties import validate_properties
+from .kicad_assets import footprint_model, stock_symbols
 from .portable import refresh_portable
+from .property_editor import PropertyEditor
 from .supplier_ui import FIELD_SUPPLIERS, choose_supplier_code
+from .suppliers import Product
+from .jlc_import import code_from
+from .library_index import LibraryEntry
 from .supplier_fields import product_fields, symbol_defaults
 from .widgets import action_menu, asset_warning
 
@@ -27,27 +32,57 @@ from .widgets import action_menu, asset_warning
 EDITOR_FIELDS = FIELDS[:6] + (("maker", "Üretici"),) + FIELDS[6:]
 
 
+def scrollable_part_fields(page):
+    """Keep the last fields reachable when the part editor is short."""
+    page.rowconfigure(0, weight=1)
+    page.columnconfigure(0, weight=1)
+    canvas = tk.Canvas(page, width=1, height=1, highlightthickness=0,
+                       background=ttk.Style(page).lookup("TFrame", "background"))
+    scroll = ttk.Scrollbar(page, command=canvas.yview)
+    canvas.configure(yscrollcommand=scroll.set)
+    canvas.grid(row=0, column=0, sticky="nsew")
+    body = ttk.Frame(canvas)
+    body.columnconfigure(1, weight=1)
+    window = canvas.create_window(0, 0, window=body, anchor="nw")
+    def resize(_event):
+        height = max(canvas.winfo_height(), body.winfo_reqheight())
+        width = canvas.winfo_width()
+        canvas.itemconfigure(window, width=width, height=height)
+        canvas.configure(scrollregion=(0, 0, width, height))
+        if height > canvas.winfo_height():
+            scroll.grid(row=0, column=1, sticky="ns")
+        else:
+            scroll.grid_remove()
+    canvas.bind("<Configure>", resize)
+    body.bind("<Configure>", resize)
+    def wheel(event):
+        canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+    for widget in (body, canvas):
+        widget.bind("<MouseWheel>", wheel)
+    return body
+
+
 class CatalogWindow:
     standard_libraries = {}
 
     def __init__(self, window, database, dbl, category, registry=None, audit_editor=False, on_back=None,
-                 back_label=None, library_name=None, read_only=False):
+                 back_label=None, library_name=None, read_only=False, on_jlc=None):
         self.window = window.winfo_toplevel()
         self.database = database
+        self.registry = registry
+        self.picker = None
+        self.picked_libraries = {}
+        self.auto_model = ""
         self.dbl = dbl
         self.category = category
         self.selected = None
         self.original_record = None
         editor_fields = EDITOR_FIELDS
-        if database is None and dbl.suffix.lower() == ".kicad_sym":
+        if database is not None:
+            editor_fields = (("display_name", "Parça adı"), *editor_fields)
+        elif dbl.suffix.lower() == ".kicad_sym":
             editor_fields = (*editor_fields, ("reference", "Referans öneki"))
         self.fields = {column: tk.StringVar() for column, _ in editor_fields}
-        template = None
-        if database is not None:
-            with closing(sqlite3.connect(database)) as connection:
-                template = connection.execute("SELECT template FROM categories WHERE name = ?", (category,)).fetchone()
-        self.technical_spec = TECHNICAL_TEMPLATES.get(template[0], ()) if template else ()
-        self.technical_fields = {key: tk.StringVar() for key, _, _ in self.technical_spec}
         self.search = tk.StringVar()
         self.ipn = tk.StringVar()
         self.status = tk.StringVar()
@@ -102,12 +137,15 @@ class CatalogWindow:
         self.table.bind("<<TreeviewSelect>>", self.load_selection)
         sections = ttk.Notebook(editor, width=400, height=260)
         sections.pack(fill="both", expand=True)
-        general, cad, suppliers = [ttk.Frame(sections, padding=8) for _ in range(3)]
-        for page, title in ((general, "Parça"), (cad, "KiCad"), (suppliers, "Tedarikçiler")):
+        part_page, cad, suppliers = [ttk.Frame(sections, padding=8) for _ in range(3)]
+        for page, title in ((part_page, "Parça"), (cad, "KiCad"), (suppliers, "Tedarikçiler")):
             sections.add(page, text=title)
+        for page in (cad, suppliers):
             page.columnconfigure(1, weight=1)
+        general = scrollable_part_fields(part_page)
         ttk.Label(general, text="Parça adı" if database is None else "IPN").grid(row=0, column=0, sticky="w")
-        self.id_entry = ttk.Entry(general, textvariable=self.ipn, state="normal" if database is None else "readonly")
+        self.id_entry = ttk.Entry(general, width=1, textvariable=self.ipn,
+                                  state="normal" if database is None else "readonly")
         self.id_entry.grid(row=0, column=1, sticky="ew")
         if database is None:
             self.table.heading("IPN", text="Parça adı")
@@ -121,12 +159,15 @@ class CatalogWindow:
                 page = suppliers
             ttk.Label(page, text=label).grid(row=index, column=0, sticky="w", padx=(0, 8))
             state = "readonly" if column == "category" else "normal"
-            ttk.Entry(page, textvariable=self.fields[column], state=state).grid(row=index, column=1, sticky="ew", pady=4)
+            entry = ttk.Entry(page, width=1, textvariable=self.fields[column], state=state)
+            entry.grid(row=index, column=1, sticky="ew", pady=4)
             if column in ("symbol", "footprint"):
                 ttk.Button(page, text="Seç", command=lambda field=column: self.choose_library_entry(field)).grid(
                     row=index, column=2, padx=(6, 0)
                 )
             elif column in FIELD_SUPPLIERS:
+                if column == "lcsc":
+                    self.lcsc_entry = entry
                 ttk.Button(page, text="Ara", command=lambda field=column: self.search_supplier(field)).grid(
                     row=index, column=2, padx=(6, 0)
                 )
@@ -134,15 +175,24 @@ class CatalogWindow:
                 ttk.Button(page, text="Gözat", command=self.choose_model).grid(
                     row=index, column=2, padx=(6, 0)
                 )
+        if on_jlc and not read_only:
+            self.jlc_button = ttk.Button(suppliers, text="JLC2KiCadLib ile getir", style="Accent.TButton",
+                                         command=lambda: self.fetch_jlc(on_jlc))
+            self.jlc_button.grid(row=len(editor_fields) + 1, column=1, columnspan=2, sticky="w", pady=(8, 0))
+            self.lcsc_entry.bind("<Return>", lambda _: self.jlc_button.invoke())
         if database is None and dbl.suffix.lower() == ".pretty":
             self.build_model_editor(cad, len(editor_fields) + 1)
-        if self.technical_spec:
-            technical = ttk.LabelFrame(general, text="Teknik alanlar", padding=(8, 3))
-            technical.grid(row=len(EDITOR_FIELDS) + 1, columnspan=3, sticky="ew")
-            technical.columnconfigure(1, weight=1)
-            for row, (key, label, _) in enumerate(self.technical_spec):
-                ttk.Label(technical, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8))
-                ttk.Entry(technical, textvariable=self.technical_fields[key]).grid(row=row, column=1, sticky="ew", pady=2)
+        self.technical_panel = ttk.LabelFrame(general, text="Teknik alanlar", padding=(8, 3))
+        self.build_technical_fields()
+        self.property_editor = None
+        if database is not None or dbl.suffix.lower() == ".kicad_sym":
+            self.property_editor = PropertyEditor(general)
+            row = len(editor_fields) + 2
+            general.rowconfigure(row, weight=1, minsize=136)
+            self.property_editor.grid(row=row, columnspan=3, sticky="nsew", pady=(8, 0))
+        for child in general.winfo_children():
+            if isinstance(child, (ttk.Entry, ttk.Label)):
+                child.bind("<MouseWheel>", lambda e: general.master.yview_scroll(-1 if e.delta > 0 else 1, "units"))
         buttons = ttk.Frame(editor)
         if not read_only:
             buttons.pack(side="bottom", fill="x", pady=(8, 0), before=sections)
@@ -163,10 +213,116 @@ class CatalogWindow:
         self.refresh()
         self.clean_state = self.form_state()
 
+    def build_technical_fields(self):
+        template = None
+        if self.database is not None and self.category is not None:
+            with closing(sqlite3.connect(self.database)) as connection:
+                template = connection.execute("SELECT template FROM categories WHERE name = ?", (self.category,)).fetchone()
+        self.technical_spec = TECHNICAL_TEMPLATES.get(template[0], ()) if template else ()
+        self.technical_fields = {key: tk.StringVar() for key, _, _ in self.technical_spec}
+        panel = self.technical_panel
+        for widget in panel.winfo_children():
+            widget.destroy()
+        if not self.technical_spec:
+            panel.grid_remove()
+            return
+        panel.grid(row=len(self.fields) + 1, columnspan=3, sticky="ew")
+        panel.columnconfigure(1, weight=1)
+        for row, (key, label, _) in enumerate(self.technical_spec):
+            ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8))
+            ttk.Entry(panel, width=1, textvariable=self.technical_fields[key]).grid(row=row, column=1, sticky="ew", pady=2)
+
+    def fetch_jlc(self, open_preview):
+        values = {key: var.get().strip() for key, var in self.fields.items()}
+        try:
+            code = code_from(values["lcsc"])
+        except ValueError as error:
+            self.status.set(str(error))
+            self.lcsc_entry.focus_set()
+            return
+        product = Product(code, values["mpn"], values["description"], None,
+                          details={"Üretici": values["maker"]}, datasheet=values["datasheet"])
+        open_preview(product)
+
     def form_state(self):
         return (self.ipn.get(), *(v.get() for v in self.fields.values()),
                 *(v.get() for v in self.technical_fields.values()),
-                *(v.get() for v in getattr(self, "extra_models", ())))
+                *(v.get() for v in getattr(self, "extra_models", ())),
+                self.property_editor.rows() if self.property_editor else ())
+
+    def load_properties(self, properties=()):
+        if self.property_editor:
+            self.property_editor.set_rows(properties)
+            self.original_properties = self.property_editor.rows()
+
+    def reload_imported_part(self, key, assets):
+        # Load the committed row (including the database edit token) before
+        # restoring unsaved user input. Empty defaults must not erase new data.
+        variables = self.fields | self.technical_fields
+        edits = {name: var.get() for (name, var), old in zip(variables.items(), self.clean_state[1:])
+                 if name not in assets and var.get() != old}
+        picks = self.picked_libraries.copy()
+        draft_name = self.ipn.get() if self.database is None and self.ipn.get() != self.clean_state[0] else ""
+        custom = self.property_editor.rows() if self.property_editor else ()
+        original = getattr(self, "original_properties", ())
+        extras = tuple(var.get() for var in getattr(self, "extra_models", ()))
+        keep_extras = extras != getattr(self, "original_extras", ())
+        if self.category is not None and "category" in assets and self.category != assets["category"]:
+            self.category = assets["category"]
+            self.build_technical_fields()
+            self.refresh()
+        if not self.table.exists(key):
+            return
+        self.selected = None
+        self.table.selection_set(key)
+        self.table.see(key)
+        self.load_selection(None)
+        if draft_name:
+            self.ipn.set(draft_name)
+        if self.property_editor and custom != original:
+            known = {name.casefold() for name, _ in (*original, *custom)}
+            added = [(name, value) for name, value in self.original_properties if name.casefold() not in known]
+            self.property_editor.set_rows((*custom, *added))
+        variables = self.fields | self.technical_fields
+        for name, value in edits.items():
+            if name in variables:
+                variables[name].set(value)
+        for field, entry in picks.items():
+            if field not in assets and self.fields[field].get() == entry.ref:
+                self.picked_libraries[field] = entry
+        if keep_extras and "model_3d" not in assets:
+            self.reset_models(extras)
+
+    def apply_jlc_import(self, code, assets):
+        """Update only the links that were actually transferred for this part."""
+        key = assets.get("ipn")
+        if key and self.selected not in (None, key):
+            self.status.set(f"{code} {key} kaydına aktarıldı. Açık parça değiştirilmedi.")
+            return
+        if self.database is None:
+            kind = self.store.kind
+            if assets.get(kind + "_library") == self.dbl:
+                name = assets[kind].partition(":")[2]
+                if kind == "symbol" or self.selected or self.ipn.get().strip() in ("", name):
+                    key = name if kind == "symbol" else name + ".kicad_mod"
+        if key and self.selected in (None, key):
+            self.reload_imported_part(key, assets)
+        for field in ("symbol", "footprint"):
+            if field not in assets:
+                continue
+            self.fields[field].set(assets[field])
+            self.picked_libraries.pop(field, None)
+            library = assets.get(field + "_library")
+            if library and (library != self.dbl or key != self.selected):
+                alias, _, name = assets[field].partition(":")
+                self.picked_libraries[field] = LibraryEntry(alias, name, library, library.parent.parent, alias)
+        if "model_3d" in assets:
+            self.auto_model = assets["model_3d"]
+            self.fields["model_3d"].set(self.auto_model)
+        if self.fields["lcsc"].get().strip().lower().startswith(("https://", "http://")):
+            self.fields["lcsc"].set(code)
+        self.status.set(f"{code} aktarıldı." + (" Formdaki değişiklikler için Kaydet’e basın."
+                                              if self.form_state() != self.clean_state else ""))
 
     def search_supplier(self, field):
         query = next((self.fields[key].get().strip() for key in ("mpn", field, "resistance")
@@ -225,39 +381,60 @@ class CatalogWindow:
         self.status.set("Ürün bilgileri forma aktarıldı. Kaydetmeden önce kontrol edin." + note)
 
     def choose_library_entry(self, field):
-        label, variable, folder, index = {
-            "symbol": ("Sembol", "KICAD10_SYMBOL_DIR", "symbols", stock_symbols),
-            "footprint": ("Footprint", "KICAD10_FOOTPRINT_DIR", "footprints", stock_footprints),
-        }[field]
-        directory = Path(os.environ.get(variable) or (kicad_share() / folder))
-        if field not in self.standard_libraries:
-            try:
-                entries = index(directory)
-            except (OSError, UnicodeError) as error:
-                messagebox.showerror(f"{label} kütüphanesi", str(error), parent=self.window)
-                return
-            if not entries:
-                messagebox.showwarning(f"{label} kütüphanesi",
-                                       f"Standart KiCad 10 kütüphanesi bulunamadı.\n{directory}",
-                                       parent=self.window)
-                return
-            self.standard_libraries[field] = entries
-        selection = LibraryPicker(self.window, self.standard_libraries[field], label, directory, field).result
-        if selection:
-            if field == "footprint":
-                self.apply_footprint(directory, selection)
-            else:
-                self.fields[field].set(selection)
+        if self.picker is not None:
+            return
+        if self.registry is not None:
+            root = self.registry.native_root
+            databases = [(self.registry.folder(key) / "parts.sqlite", item["name"])
+                         for key, item in self.registry.state["libraries"].items()]
+        elif self.database is None:
+            root, databases = self.dbl.parent.parent, []
+        else:
+            folder = self.database.parent
+            root = folder.parent.parent if folder.parent.name == "catalogs" else folder / "libraries"
+            databases = [(self.database, folder.name)]
 
-    def apply_footprint(self, directory, selection):
+        def finish(entry):
+            self.picker = None
+            self.body.pack(fill="both", expand=True)
+            if entry is None:
+                return
+            if field == "footprint":
+                self.apply_footprint(entry.library.parent, entry.ref, entry=entry)
+            else:
+                self.fields["symbol"].set(entry.ref)
+                self.status.set(f"Sembol seçildi · {entry.ref}")
+            self.picked_libraries[field] = entry
+
+        self.picker = LibraryPicker(self.body.master, field, finish, native_root=root, databases=databases,
+                                    initial=self.fields[field].get().strip())
+        self.body.pack_forget()
+        self.picker.pack(fill="both", expand=True)
+        self.picker.search.focus_set()
+
+    def apply_footprint(self, directory, selection, *, entry=None):
         current = self.fields["model_3d"].get().strip()
-        old_default = footprint_model(directory, self.fields["footprint"].get().strip())
-        if not current or current == old_default or (old_default and (
+        old_ref = self.fields["footprint"].get().strip()
+        previous = self.picked_libraries.pop("footprint", None)
+        old_folder = self.dbl.parent.parent / "footprints" if self.database is None else directory
+        old_default = (footprint_model(previous.library.parent, previous.physical_ref)
+                       if previous and previous.ref == old_ref else footprint_model(old_folder, old_ref))
+        default = footprint_model(directory, entry.physical_ref if entry else selection)
+        if entry and default and not default.startswith(("${KICAD", "kicad-embed://")):
+            path = picked_model_path(entry, default, kicad_share())
+            if path and path.is_file():
+                default = path.resolve().as_posix()
+        if not current or current in (old_default, self.auto_model) or (old_default and (
                 current.replace("\\", "/").endswith("/models/" + Path(old_default).name)
                 or current == f"models/{Path(old_default).name}")):
-            self.fields["model_3d"].set(footprint_model(directory, selection))
+            self.fields["model_3d"].set(default)
+        self.auto_model = default
         self.fields["footprint"].set(selection)
         self.status.set(f"Footprint seçildi: {selection}. Parçaya işlemek için Kaydet’e basın.")
+
+    def reset_picks(self):
+        self.picked_libraries.clear()
+        self.auto_model = ""
 
     def choose_model(self):
         path = filedialog.askopenfilename(
@@ -282,14 +459,14 @@ class CatalogWindow:
             if has_makers:
                 rows = connection.execute(
                     "SELECT r.id, r.category, r.resistance, r.mpn, r.lcsc, r.part_code, "
-                    "r.mouser, r.digikey, r.description, COALESCE(m.manufacturer, '') "
+                    "r.mouser, r.digikey, r.description, COALESCE(m.manufacturer, ''), r.technical_data "
                     "FROM resistors r LEFT JOIN kpm_manufacturers m ON m.id = r.id "
                     "WHERE (? IS NULL OR r.category = ? COLLATE NOCASE) ORDER BY r.id",
                     (self.category, self.category),
                 ).fetchall()
             else:
                 rows = connection.execute(
-                    "SELECT id, category, resistance, mpn, lcsc, part_code, mouser, digikey, description "
+                    "SELECT id, category, resistance, mpn, lcsc, part_code, mouser, digikey, description, technical_data "
                     "FROM resistors WHERE (? IS NULL OR category = ? COLLATE NOCASE) ORDER BY id",
                     (self.category, self.category),
                 ).fetchall()
@@ -312,6 +489,7 @@ class CatalogWindow:
         with closing(sqlite3.connect(self.database)) as connection:
             row = read_record(connection, selection[0])
         if row:
+            self.reset_picks()
             self.original_record = row
             self.saved_technical_json = row[-2]
             self.supplier_mpn = None
@@ -326,13 +504,18 @@ class CatalogWindow:
                 technical_data = {}
             if not isinstance(technical_data, dict):
                 technical_data = {}
+            self.fields["display_name"].set(technical_data.get("kpm_part_name") or "")
+            custom = technical_data.get("kpm_properties")
+            self.load_properties(custom.items() if isinstance(custom, dict) else ())
             for key, field in self.technical_fields.items():
                 field.set(technical_data.get(key, ""))
 
         self.clean_state = self.form_state()
 
     def clear(self):
+        self.reset_picks()
         self.duplicate()
+        self.load_properties()
         for field in self.fields.values():
             field.set("")
         for field in self.technical_fields.values():
@@ -408,16 +591,26 @@ class CatalogWindow:
             technical_data[key] = value
         ipn = self.selected
         try:
-            technical_json = merge_technical(self.saved_technical_json, self.technical_fields, technical_data)
+            display_name = self.fields["display_name"].get().strip()
+            if display_name:
+                technical_data["kpm_part_name"] = display_name
+            custom = validate_properties(self.property_editor.rows())
+            if custom:
+                technical_data["kpm_properties"] = custom
+            edited = (*self.technical_fields, "kpm_part_name", "kpm_properties")
+            technical_json = merge_technical(self.saved_technical_json, edited, technical_data)
             ipn, snapshot, missing = save_record(
                 self.database, self.category, ipn, self.original_record, values, maker,
-                technical_json, self.supplier_mpn,
+                technical_json, self.supplier_mpn, picked_libraries=self.picked_libraries,
             )
         except (OSError, ValueError, sqlite3.Error) as error:
             messagebox.showerror("Kayıt hatası", str(error), parent=self.window)
             return
+        self.reset_picks()
         self.original_record = snapshot
         self.saved_technical_json = technical_json
+        self.fields["display_name"].set(display_name)
+        self.load_properties(custom.items())
         self.selected = ipn
         self.ipn.set(ipn)
         self.fields["symbol"].set(snapshot[2])

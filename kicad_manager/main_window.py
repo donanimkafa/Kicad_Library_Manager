@@ -6,10 +6,12 @@ import tkinter as tk
 from .catalog_browser import CatalogBrowser, NAVY, TEAL, PAPER, INK, MUTED, LINE, label
 from .catalog_data import registry_snapshot
 from .common import file_atomic
-from .native_parts import is_native
+from .native_parts import NativeParts, is_native
+from .jlc_ui import JlcPreview
 from .native_part_ui import PartEditorPanel
 from .api_settings import ApiSettingsTab
 from .libraries_ui import LibrariesTab
+from .project_import_ui import ProjectImport
 from .supplier_ui import FIELD_SUPPLIERS, SupplierTab
 
 
@@ -89,6 +91,7 @@ class CategoryWindow:
         host.pack(fill="both", expand=True)
         self.host = host
         self.editor = None
+        self.jlc_page = None
         self.pages = {}
         self.nav = {}
         self.nav_icons = {}
@@ -104,13 +107,14 @@ class CategoryWindow:
             self.all_parts = CatalogBrowser(host, None, self.edit_source, None, self.search_product,
                                             sources=self.library_sources)
             self.pages["Tüm Parçalar"] = self.all_parts
-        self.suppliers = SupplierTab(host, on_catalog=self.supplier_part)
+        self.suppliers = SupplierTab(host, on_catalog=self.supplier_part,
+                                     on_jlc=self.fetch_jlc if registry is not None else None)
         self.pages["Tedarikçi Arama"] = self.suppliers
         if registry is not None:
             self.pages["Kütüphaneler"] = LibrariesTab(host, registry, self.activate_library, self.refresh,
                                                       database if is_native(database) else None, catalog_key=catalog_key, show_editor=self.show_editor,
                                                       open_catalog=self.open_catalog)
-            self.pages["Kütüphaneler"].status.set(startup_error)
+            self.pages["Projeden Aktar"] = ProjectImport(host, self.pages["Kütüphaneler"])
             window.title(f"KiCad Library Manager  2.9.0 Beta 2 · {active}")
         self.pages["API Ayarları"] = ApiSettingsTab(host)
         for name in self.pages:
@@ -141,6 +145,8 @@ class CategoryWindow:
                 window.bind("<Control-k>", dispatch, add="+")
                 window._catalog_shortcut = True
         self.navigate("Kütüphaneler" if show_libraries else "Katalog")
+        if startup_error and registry is not None:
+            self.pages["Kütüphaneler"].status.set(startup_error)
 
     @staticmethod
     def draw_nav_icon(c, name):
@@ -162,23 +168,33 @@ class CategoryWindow:
             line(2, 7, 11, 2, 20, 7, 11, 12, 2, 7)
             for y in (11, 15):
                 line(2, y, 11, y+5, 20, y)
+        elif name == "Projeden Aktar":
+            line(11, 2, 11, 14)
+            line(5, 8, 11, 14, 17, 8)
+            line(3, 14, 3, 19, 19, 19, 19, 14)
         elif name == "API Ayarları":
             c.create_oval(2, 3, 12, 13, outline=stroke, width=1.5)
             line(11, 12, 18, 19, 21, 16, 18, 13)
 
     def global_search(self, event=None):
         self.navigate("Tüm Parçalar")
-        if self.editor is None:
+        if self.editor is None and self.jlc_page is None:
             self.all_parts.focus_search()
         return "break"
 
     def navigate(self, name):
+        if self.jlc_page is not None and not self.jlc_page.back():
+            return
         if self.editor is not None and not self.editor.close():
             return
         if self.registry and name != "Tedarikçi Arama":
             bar = getattr(self.pages["Kütüphaneler"], "target_bar", None)
             if bar is not None and bar.winfo_exists():
                 bar.destroy()
+        if name == "Kütüphaneler":
+            self.pages[name].refresh_links()
+        if name == "Projeden Aktar":
+            self.pages[name].refresh_targets()
         self.current_page = name
         if name == "Katalog" and self.database is not None:
             self.catalog.favorites.reload()
@@ -202,11 +218,9 @@ class CategoryWindow:
         for key, item in self.registry.state["libraries"].items():
             label = item["name"] + " · Katalog" + (" · Arşivde" if item["archived"] else "")
             sources.append((self.registry.folder(key) / "parts.sqlite", label, item["archived"]))
-        for folder, pattern, kind in (("symbols", "*.kicad_sym", "Şematik"),
-                                      ("footprints", "*.pretty", "Footprint")):
-            for path in sorted((self.registry.native_root / folder).glob(pattern)):
-                if (folder == "symbols" and path.is_file()) or (folder == "footprints" and path.is_dir()):
-                    sources.append((path, f"{path.stem} · {kind}", False))
+        for path in sorted((self.registry.native_root / "symbols").glob("*.kicad_sym")):
+            if path.is_file():
+                sources.append((path, f"{path.stem} · Şematik", False))
         return sources
 
     def edit_source(self, part):
@@ -224,6 +238,39 @@ class CategoryWindow:
         self.suppliers.query.delete(0, "end")
         self.suppliers.query.insert(0, part[field] or part["mpn"] or part["resistance"])
         self.suppliers.search()
+
+    def fetch_jlc(self, product):
+        if not product or self.jlc_page is not None:
+            return
+        previous = self.editor or self.pages[self.current_page]
+        crumb = self.crumb.cget("text")
+        view = self.editor.view if self.editor else None
+        preferred = (view.database or view.dbl) if view else self.database
+        libraries = self.pages["Kütüphaneler"]
+
+        def restore(transferred):
+            assets = self.jlc_page.saved_assets
+            self.jlc_page = None
+            previous.pack(fill="both", expand=True)
+            self.crumb.configure(text=crumb)
+            if self.database in transferred:
+                self.refresh()
+            if view and preferred in transferred:
+                if is_native(preferred):
+                    view.store = NativeParts(preferred)
+                if view.search.get():
+                    view.search.set("")  # The saved row may no longer match the old filter.
+                else:
+                    view.refresh()
+            if view and assets:
+                view.apply_jlc_import(product.code, assets)
+
+        self.jlc_page = JlcPreview(self.host, libraries, product, restore,
+                                   preferred=preferred, category=view.category if view else None)
+        previous.pack_forget()
+        self.crumb.configure(text=f"Parça ekle   /   JLC2KiCadLib   /   {product.code}")
+        self.jlc_page.pack(fill="both", expand=True)
+        self.jlc_page.fetch()
 
     def supplier_part(self, field, product):
         if self.registry:
@@ -256,12 +303,14 @@ class CategoryWindow:
             if after_close:
                 after_close()
 
-        panel = PartEditorPanel(self.host, database, dbl, restore, **options)
+        panel = PartEditorPanel(self.host, database, dbl, restore, registry=self.registry,
+                                on_jlc=self.fetch_jlc if self.registry else None, **options)
         self.editor = panel
         page.pack_forget()
         panel.pack(fill="both", expand=True)
         title = options.get("library_name") or options.get("category") or database.stem
-        self.crumb.configure(text=f"{self.current_page}   /   {title}   /   Parça")
+        action = "Parça" if options.get("ipn") else "Parça ekle"
+        self.crumb.configure(text=f"{self.current_page}   /   {title}   /   {action}")
         panel.view.table.focus_set()
         return panel
 

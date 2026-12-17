@@ -9,6 +9,7 @@ from tkinter import ttk
 import webbrowser
 
 from .catalog_dialogs import LibraryPicker
+from .library_index import LibraryEntry
 from .api_settings import search_credentials
 from .common import kicad_share
 from .kicad_assets import stock_footprints
@@ -47,7 +48,7 @@ def choose_supplier_code(parent, field, query, apply_product, apply_footprint=No
 
 
 class SupplierTab(ttk.Frame):
-    def __init__(self, parent, source=None, on_select=None, on_footprint=None, on_catalog=None):
+    def __init__(self, parent, source=None, on_select=None, on_footprint=None, on_catalog=None, on_jlc=None):
         super().__init__(parent, padding=12)
         self.on_select = on_select
         self.products = {}
@@ -100,6 +101,11 @@ class SupplierTab(ttk.Frame):
                     on_catalog(field, product)
             self.new_part = ttk.Button(actions, text="Parça formuna aktar", command=open_form, state="disabled")
             self.new_part.pack(side="left", padx=4)
+        self.jlc_button = None
+        if on_jlc:
+            self.jlc_button = ttk.Button(actions, text="JLC dosyalarını getir", state="disabled",
+                                         style="Accent.TButton", command=lambda: on_jlc(self.selected_product()))
+            self.jlc_button.pack(side="left", padx=4)
         self.suggest = ttk.Button(actions, text="Footprint öner", command=self.suggest_footprint, state="disabled")
         self.suggest.pack(side="left", padx=6)
         self.status = tk.StringVar(self)
@@ -127,14 +133,20 @@ class SupplierTab(ttk.Frame):
                             "Ürün bilgilerinde tanınan bir kılıf bulunamadı.")
             return
         action = "Kodu ve footprint’i forma aktar" if self.on_footprint else "Footprint adını kopyala"
-        entry = LibraryPicker(self.winfo_toplevel(), matches, f"{package} · Footprint", directory, "footprint",
-                              confirm_text=action).result
-        if entry and self.on_footprint:
-            self.on_footprint(product, directory, entry)
-        elif entry:
-            self.clipboard_clear()
-            self.clipboard_append(entry)
-            self.status.set(f"Kopyalandı: {entry}")
+        def finish(choice):
+            if choice and self.on_footprint:
+                self.on_footprint(product, directory, choice.ref)
+            elif choice:
+                self.clipboard_clear()
+                self.clipboard_append(choice.ref)
+                self.status.set(f"Kopyalandı: {choice.ref}")
+
+        choices = [LibraryEntry(alias, name, directory / (alias + ".pretty"), directory.parent, alias)
+                   for alias, name in (ref.split(":", 1) for ref in matches)]
+        picker = LibraryPicker(self, "footprint", finish, choices=choices, title=f"{package} · Footprint",
+                               confirm_text=action)
+        picker.place(x=0, y=0, relwidth=1, relheight=1)
+        picker.search.focus_set()
 
     def copy_code(self):
         product = self.selected_product()
@@ -164,6 +176,9 @@ class SupplierTab(ttk.Frame):
         self.use.state(["!disabled" if product and product.code else "disabled"])
         if self.new_part:
             self.new_part.state(["!disabled" if product else "disabled"])
+        if self.jlc_button:
+            available = product and product.code and source == FIELD_SUPPLIERS["lcsc"]
+            self.jlc_button.state(["!disabled" if available else "disabled"])
         self.suggest.state(["!disabled" if product else "disabled"])
         if product:
             self.after(150, self.load_photo, self.photo_request, product)

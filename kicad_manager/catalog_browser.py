@@ -1,6 +1,7 @@
 """Searchable catalog overview and part inspector for the desktop workspace."""
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from tkinter import messagebox
@@ -10,15 +11,15 @@ from tkinter import ttk
 from .catalog_data import registry_snapshot
 from .catalog_dialogs import AlternativesDialog
 from .common import kicad_share
-from .kicad_assets import find_asset_library
+from .kicad_assets import find_asset_library, footprint_model
 from .previews import render_footprint_3d, render_library_entry
-from .storage_layout import asset_root
+from .storage_layout import asset_root, workspace_model
 from .part_list import CatalogList
 from .favorites import Favorites
 import sqlite3
 from .equivalents import demo_parts, suggest
 from .native_parts import is_native, native_asset
-from .preview_viewer import PreviewImage, PreviewViewer
+from .preview_viewer import attach_preview
 
 
 NAVY = "#172b3c"
@@ -38,20 +39,67 @@ def card(parent):
     return tk.Frame(parent, bg="white", highlightbackground=LINE, highlightthickness=1)
 
 
+def part_title(part):
+    return part.get("display_name") or part["mpn"] or part["resistance"] or part["id"]
+
+
+def resolve_library(database, kind, alias, libraries):
+    if not alias or Path(alias).name != alias or alias in (".", ".."):
+        return None
+    local = native_asset(database, kind, alias) if is_native(database) else None
+    if local:
+        return local
+    if alias in libraries:
+        _, filename = libraries[alias]
+        return asset_root(database.parent) / kind / Path(filename).name
+    return find_asset_library(alias, kind, None, kicad_share())
+
+
+def footprint_models(database, libraries):
+    """Resolve each linked footprint once per source and scan."""
+    @cache
+    def library_for(alias):
+        return resolve_library(database, "footprints", alias, libraries)
+
+    @cache
+    def lookup(ref):
+        alias, _, name = ref.partition(":")
+        if not name or Path(name).name != name:
+            return ""
+        try:
+            library = library_for(alias)
+            if library:
+                model = footprint_model(library.parent, f"{library.stem}:{name}")
+                return model if isinstance(model, str) else ""
+        except (OSError, ValueError, IndexError, TypeError):
+            # A broken link must not hide the component or the rest of its library.
+            return ""
+        return ""
+
+    return lookup
+
+
 def combined_snapshot(sources):
     parts, categories, errors, loaded = {}, set(), [], []
     for database, name, archived in sources:
+        if database.suffix.lower() == ".pretty":
+            continue
         try:
             if not database.exists():
                 raise FileNotFoundError(database)
             snapshot = registry_snapshot(database)
+            model_for = footprint_models(database, snapshot.libs)
             source_parts = {}
             for key, part in snapshot.parts.items():
                 if not all(field in part for field in ("category", "maker", "mpn", "resistance", "symbol",
                                                        "footprint", "model_3d", "description", "lcsc", "mouser", "digikey")):
                     raise ValueError("Katalog alanları eksik")
-                source_parts[database, key] = dict(part, source=database, library=name, archived=archived,
-                                                   aliases=snapshot.libs)
+                if (part["symbol"] or "").strip() in ("", "~"):
+                    continue
+                row = dict(part, source=database, library=name, archived=archived, aliases=snapshot.libs)
+                if row["footprint"] and not row["model_3d"]:
+                    row["model_3d"] = model_for(row["footprint"])
+                source_parts[database, key] = row
             categories.update(p["category"] or "" for p in source_parts.values())
             parts.update(source_parts)
             loaded.append(name)
@@ -129,7 +177,7 @@ class CatalogBrowser(tk.Frame):
         self.favorite_filter.pack(side="right")
         entry.configure(width=6)
         entry.pack(side="left", fill="x", expand=True)
-        hint = label(entry, "MPN, IPN veya değer ara…", color=MUTED)
+        hint = label(entry, "Parça adı, MPN, IPN veya özellik ara…", color=MUTED)
         hint.configure(bg="#f1f5f3", cursor="xterm")
         hint.place(x=2, rely=.5, anchor="w")
         hint.bind("<Button-1>", lambda _: entry.focus_set())
@@ -332,7 +380,8 @@ class CatalogBrowser(tk.Frame):
             if maker and p["maker"] != maker:
                 continue
             hay = " ".join(str(p.get(k) or "") for k in ("id", "mpn", "resistance", "maker", "description",
-                           "category", "library", "symbol", "part_code", "lcsc", "mouser", "digikey", "footprint")).casefold()
+                          "category", "library", "symbol", "part_code", "lcsc", "mouser", "digikey",
+                          "footprint", "display_name", "custom_properties")).casefold()
             if all(term in hay for term in terms):
                 state = next((s for k, s in (("symbol", "Sembol eksik"), ("footprint", "Footprint eksik"),
                                              ("model_3d", "3B eksik")) if not p[k]), "Tanımlı")
@@ -341,7 +390,11 @@ class CatalogBrowser(tk.Frame):
                 totals[scope] += 1
                 if self.scope in ("Tümü", scope):
                     summary = p.get("library") or p["description"] or p["maker"] or p["id"]
-                    rows.append((ipn, p["mpn"] or p["resistance"] or p["id"], p["category"], state, summary))
+                    if self.sources and p["footprint"]:
+                        summary = f"{p['footprint']}  ·  {summary}"
+                    if p.get("display_name") and p["mpn"] and p["mpn"] != p["display_name"]:
+                        summary = f"{p['mpn']}  ·  {summary}"
+                    rows.append((ipn, part_title(p), p["category"], state, summary))
         for title, control in self.chips.items():
             control.configure(text=f"{title} ({totals[title]})",
                               bg=TEAL if self.scope == title else "#edf3f6",
@@ -450,7 +503,7 @@ class CatalogBrowser(tk.Frame):
         self.edit_button.state(["!disabled" if p and not archived and self.scan is None and len(self.table.selected) == 1 else "disabled"])
         if self.sources:
             self.edit_button.configure(text="Arşivde · Salt okunur" if archived else "Kaynağında düzenle")
-        self.title.configure(text=(p["mpn"] or p["resistance"] or p["id"]) if p else "Parça ayrıntıları")
+        self.title.configure(text=part_title(p) if p else "Parça ayrıntıları")
         self.subtitle.configure(text=(p["maker"] or p["category"]) if p else "Listeden bir parça seçin.")
         if not p:
             return
@@ -542,6 +595,12 @@ class CatalogBrowser(tk.Frame):
             if value:
                 label(resources, name, size=9, color=MUTED).pack(fill="x")
                 label(resources, value, wraplength=240, justify="left").pack(fill="x", pady=(0, 5))
+        if p.get("display_name") and p["mpn"] and p["mpn"] != p["display_name"]:
+            label(general, f"MPN   {p['mpn']}", color=MUTED, wraplength=300, justify="left").pack(fill="x")
+        if p.get("custom_properties"):
+            label(general, "Ek özellikler", bold=True, size=11).pack(fill="x", pady=(6, 2))
+            for key, value in p["custom_properties"].items():
+                label(general, f"{key}   ·   {value}", wraplength=300, justify="left").pack(fill="x")
         label(general, "Tedarikçiler", bold=True, size=11).pack(fill="x")
         for field, name in (("lcsc", "LCSC"), ("mouser", "Mouser"), ("digikey", "DigiKey")):
             row = tk.Frame(general, bg="white")
@@ -571,53 +630,22 @@ class CatalogBrowser(tk.Frame):
         alias, _, name = ref.partition(":")
         if not alias or not name or Path(name).name != name:
             return None
-        local_library = native_asset(database, kind, alias) if is_native(database) else None
-        if local_library:
-            library = local_library
-        elif alias in libraries:
-            _, filename = libraries[alias]
-            library = asset_root(database.parent) / kind / Path(filename).name
-        else:
-            library = find_asset_library(alias, kind, None, kicad_share())
+        library = resolve_library(database, kind, alias, libraries)
         if not library or not library.exists():
             return None
         entry = f"{library.stem}:{name}"
         if field == "model_3d":
             root = database.parent.parent if is_native(database) else database.parent
-            return render_footprint_3d(library.parent, entry, part[field], root, catalog=True)
+            model = part[field]
+            if is_native(database) and not model.startswith(("${", "kicad-embed://")) and not Path(model).is_absolute():
+                model = str(workspace_model(model, library / (name + ".kicad_mod"), root))
+            return render_footprint_3d(library.parent, entry, model, root, catalog=True)
         return render_library_entry(library.parent, entry, field, catalog=True)[0]
 
     def show_thumbnail(self, tile, png, field):
-        artwork = PreviewImage(self.winfo_toplevel(), png)
-        last_size = None
-        magnification = 1
-        def fit(_event=None):
-            nonlocal last_size
-            size = tile.winfo_width(), tile.winfo_height()
-            if size == last_size:
-                return
-            last_size = size
-            scale = artwork.fit(size[0]-14, size[1]-14) * magnification
-            tile.image = artwork.scaled(scale)
-            tile.configure(image=tile.image, text="")
         name = {"symbol": "Sembol", "footprint": "Footprint", "model_3d": "3B model"}[field]
         title = f"{self.title.cget('text')} · {name}"
-        def open_view(_event=None):
-            PreviewViewer(self.winfo_toplevel(), title, artwork)
-        def magnify(factor):
-            nonlocal magnification, last_size
-            magnification = max(.5, min(3, magnification * factor)) if factor else 1
-            last_size = None
-            fit()
-        if field == "model_3d":
-            for button, command in zip(self.model_tools, (lambda: magnify(0), lambda: magnify(1.25),
-                                                         lambda: magnify(.8), open_view)):
-                button.configure(state="normal", command=command)
-        tile.configure(cursor="hand2", takefocus=True)
-        tile.bind("<Double-1>", open_view)
-        tile.bind("<Return>", open_view)
-        tile.bind("<Configure>", fit)
-        fit()
+        attach_preview(tile, png, title, self.model_tools if field == "model_3d" else ())
 
     def poll_previews(self):
         self.timer = None

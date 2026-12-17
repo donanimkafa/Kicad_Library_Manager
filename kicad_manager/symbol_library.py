@@ -46,15 +46,15 @@ class SymbolLibrary:
         need(len(symbols) == len(nodes), "Dosyada aynı adda birden fazla sembol var.")
         self.data, self.text, self.root, self.symbols = data, text, root, symbols
 
-    def _save(self, text):
+    def _save(self, text, files=None):
         need(self.path.read_bytes() == self.data,
              "Dosya başka bir uygulamada değişti. Kütüphaneyi yeniden açın.")
         need("20231120" <= v(self.root, "version") <= VERSION,
              "Bu sürümü düzenlemek için kütüphaneyi KiCad 10 Sembol Editörü ile güncelleyin.")
         encoding = "utf-8-sig" if self.data.startswith(b"\xef\xbb\xbf") else "utf-8"
         data = text.encode(encoding)
-        if self.data != data:
-            apply_files({self.path: data}, HOME / "symbol-backups" / uuid4().hex)
+        if self.data != data or files:
+            apply_files({**(files or {}), self.path: data}, HOME / "symbol-backups" / uuid4().hex)
             self._load(data)
 
     def add(self, name, values):
@@ -91,7 +91,7 @@ class SymbolLibrary:
         need(v(source.root, "version") <= v(self.root, "version"),
              "Kaynak dosya daha yeni. Hedefi önce KiCad Sembol Editörü ile güncelleyin.")
 
-    def import_symbol(self, source, name):
+    def import_symbol(self, source, name, *, footprint=None, files=None):
         need(name not in self.symbols, "Bu isimde bir sembol zaten var.")
         self.check_source_version(source)
         snippets, seen = [], set()
@@ -102,6 +102,15 @@ class SymbolLibrary:
             if name in self.symbols:
                 need(self.symbols[name] == node, "Hedefte farklı bir temel sembol var: " + name)
             else:
-                snippets.append(raw(source.text, node))
+                snippet = raw(source.text, node)
+                if not snippets and footprint:
+                    local = parse(snippet)
+                    existing = prop(local, "Footprint")
+                    if existing:
+                        snippet = edit(snippet, [sub(existing[2], footprint)])
+                    else:
+                        pos = local[1].end
+                        snippet = snippet[:pos] + " " + property_text("Footprint", footprint) + snippet[pos:]
+                snippets.append(snippet)
             name = v(node, "extends")
-        self._save(append_nodes(self.text, self.root, reversed(snippets)))
+        self._save(append_nodes(self.text, self.root, reversed(snippets)), files)
